@@ -256,8 +256,100 @@ Example `results.txt`:
 - `main.go` — all the scanner code (one file, easy to read)
 - `parse_test.go` — unit tests (DNS parser, CIDR sampling, loaders)
 - `go.mod` — Go module (no dependencies)
-- `data/` — Iran ranges, resolvers, private resolvers, sites, SNI candidates
+- `data/` — Iran ranges, resolvers, private resolvers, sites, SNI candidates, subdomain prefixes
 - `README.md` — this file
 
 `results.txt` / `results.json` / `results.csv` are local run outputs —
 they are not part of the repository.
+
+---
+
+## Version 3 — what changed / نسخه ۳ — چه چیزی عوض شد
+
+v3 takes the best ideas from other open-source scanners — as a model,
+improved for our job — and adds them without slowing the tool down.
+All v2 flags and the menu still work; v3 only adds.
+
+### Ideas borrowed, and what we improved / ایده‌هایی که گرفتیم و بهتر کردیم
+
+- **PYDNS-Scanner** (DNS scanner): hijack detection, open-resolver check,
+  DNSSEC validation, several record types, shuffle/resume scanning,
+  per-server latency ranking, smart detection even on error responses.
+  → **Our version:** the resolver sweep now runs a *deep* check per
+  resolver — A + AAAA (+ any `-qtypes`: TXT, MX, NS, CNAME), EDNS0 with the
+  DNSSEC DO bit, a random-subdomain wildcard probe, and the answers are
+  compared with trusted control resolvers (`-control`, default
+  8.8.8.8,1.1.1.1). Each result gets a verdict: `clean`, `hijacked`,
+  `filtered`, `refused`, `timeout`, `nxdomain`, `servfail`, `nodata` or
+  `open-unverified` (never "hijacked" when the control itself is
+  unreachable — that would be a false accusation). After a sweep the
+  tool prints verdict counts and the 10 fastest clean resolvers.
+  The default probe domain is `example.com` (one stable answer worldwide),
+  so geo-DNS differences cannot cause false hijack verdicts.
+  Range sampling is now bidirectional (both ends of each CIDR).
+- **BugScanX** (SNI bug-host toolkit): subdomain scanning, domains hosted
+  on the same IP, TXT records, open-port checks.
+  → **Our version:** `-subdomains <domain>` tries the prefixes in
+  `data/subdomains.txt`, resolves each host, and TLS-tests it with that
+  name as SNI, reporting SAN match/wildcard/mismatch; `-reverse` groups
+  `sites.txt` by resolved IP to find SNI fronting candidates.
+- **mr-scanner** (SNI/DPI research): SAN-aware SNI analysis, DoH/DoT
+  checks, QUIC probe, confidence scoring.
+  → **Our version:** SNI results now record the certificate SANs and a
+  verdict (`sni-match`, `sni-wildcard`, `sni-mismatch`, `sni-no-cert`);
+  `-dot` tests DNS-over-TLS on 853 and `-doh` tests DNS-over-HTTPS on 443
+  with a real DNS query and the same control verdicts; `-quic` sends a
+  minimal QUIC v1 Initial (stdlib only, hand-built ClientHello) to
+  UDP/443 — any reply means a QUIC stack is there. Verdicts are the
+  confidence score, in plain words.
+- **OONI / Censored Planet** (methodology): compare what the tested path
+  returns against a trusted control, and separate *blocking* from
+  *failure*.
+  → **Our version:** every deep DNS/DoT/DoH verdict is control-vs-
+  experiment, and verdicts distinguish hijack/filter/refuse/timeout
+  instead of a single open/closed.
+- **SanicDNS** (raw speed): parallelism ideas only.
+  → **Our version:** nothing new to add — the worker pool and rate limit
+  were already there. Its DPDK raw-socket engine was deliberately NOT
+  taken (see below).
+
+### New flags / پرچم‌های جدید
+
+| Flag | Default | Meaning / معنی |
+|---|---|---|
+| `-qtypes` | `A,AAAA` | DNS record types for deep checks / نوع رکوردهای DNS |
+| `-control` | `8.8.8.8,1.1.1.1` | Trusted control resolvers / ریزالورهای مرجع برای مقایسه |
+| `-dot` | `false` | Also test DNS-over-TLS on 853 / تست DoT |
+| `-doh` | `false` | Also test DNS-over-HTTPS on 443 / تست DoH |
+| `-quic` | `false` | QUIC probe on UDP/443 instead of TCP / تست QUIC |
+| `-subdomains` | _(empty)_ | Bug-host scan for a base domain / اسکن ساب‌دامین |
+| `-subdomains-file` | `data/subdomains.txt` | Prefix list for `-subdomains` / لیست پیشوندها |
+| `-reverse` | `false` | Group `-sites` domains by resolved IP / گروه‌بندی معکوس IP |
+
+Menu: options 8 (subdomain scan), 9 (reverse IP) and 10 (QUIC probe)
+were added; the resolver sweep (option 2) now does the deep hijack check.
+
+### Output changes / تغییر خروجی
+
+- `results.json` is extended, not broken: new fields `verdict`,
+  `answers`, `dnssec`, `edns` (empty for old modes).
+- `results.csv` has the same 4 extra columns.
+- `-reverse` also writes `results-reverse.txt` (IP → domains table).
+
+### Deliberately NOT added / عمداً اضافه نشد
+
+- **DPDK / raw sockets** (SanicDNS): needs root, hugepages, kernel
+  ≥ 5.11, x86_64 — too heavy for a tool that must run anywhere.
+- **Slipstream / SlipNet proxy + tunnel testing** (PYDNS-Scanner): tests
+  DNS tunneling proxies, not outage reachability — out of scope.
+- **ISP lookup via ip-api.com** (PYDNS-Scanner): needs an outside
+  service; during an outage it is unreachable anyway.
+- **JA3 fingerprinting and TLS record fragmentation as bypass**
+  (mr-scanner): research/bypass tooling, not scanning; fragmentation
+  needs raw control over TLS records that stdlib does not give.
+- **41-plugin DAG, SQLite persistence, TUI, Android app, audio
+  alerts, MTU setting, internet-wide scanning**: bloat. The scanner
+  stays one Go file, stdlib only, no root, no dependencies.
+- **MX / NS as default query types**: available via `-qtypes`, but not
+  default — A/AAAA is enough to judge a resolver, and more queries
+  per resolver would slow the sweep.
