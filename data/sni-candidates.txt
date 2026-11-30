@@ -1,0 +1,35 @@
+# SNI names to test in SNI mode — outage-scanner data file
+# Generated: 2026-11-30
+# Use with: ./scanner -cidr <target-range> -sni-list data/sni-candidates.txt
+# Or pick one name with: ./scanner -cidr <range> -sni <name>
+# A TLS handshake that completes means the target IP accepts that SNI.
+# Gaming/CDN SNIs are included because their real traffic is huge and
+# they are commonly used as Reality/TLS destinations.
+
+# --- Big global SNIs ---
+www.google.com
+www.microsoft.com
+www.apple.com
+www.cloudflare.com
+www.amazon.com
+www.facebook.com
+www.youtube.com
+www.wikipedia.org
+www.github.com
+www.yahoo.com
+www.bing.com
+
+# --- Gaming / CDN SNIs (common Reality destinations) ---
+gaijinent.com
+cmp2-fra1.steamserver.net
+steamserver.net
+www.steampowered.com
+store.steampowered.com
+
+# --- Iranian SNIs (test against Iran IPs from abroad) ---
+www.digikala.com
+www.snapp.ir
+www.aparat.com
+www.cafebazaar.ir
+www.bankmellat.ir
+www.arvancloud.ir

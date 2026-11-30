@@ -1,0 +1,92 @@
+# Sites to test during an outage — outage-scanner data file
+# Generated: 2026-11-30
+# One domain per line. The scanner resolves each domain (system DNS + a
+# chosen resolver) and TCP-connects to its IPs on 443, then does a TLS
+# handshake with the domain as SNI and records the certificate name.
+# Domains are grouped: Iranian services that may stay reachable on the
+# national network, Iranian infrastructure, and big global SNIs.
+# Add or remove domains freely — keep only what you are allowed to test.
+
+# --- Iranian e-commerce & services (often whitelisted on the national network) ---
+digikala.com
+snapp.ir
+cafebazaar.ir
+aparat.com
+divar.ir
+emalls.ir
+torob.com
+basalam.com
+esam.ir
+filimo.com
+namava.ir
+telewebion.com
+rubika.ir
+eitaa.ir
+soroush.ir
+bale.ai
+
+# --- Iranian banks & finance ---
+bankmellat.ir
+bmi.ir
+bki.ir
+sep.ir
+banksepah.ir
+tejaratbank.ir
+shapa.ir
+cbi.ir
+
+# --- Iranian government ---
+gov.ir
+dolat.ir
+ereg.ir
+
+# --- Iranian telecom / ISPs ---
+mci.ir
+irancell.ir
+rightel.ir
+tci.ir
+shatel.ir
+hiweb.ir
+
+# --- Iranian CDN / hosting ---
+arvancloud.ir
+parspack.com
+
+# --- Global services (big SNIs worth testing) ---
+google.com
+www.google.com
+microsoft.com
+www.microsoft.com
+apple.com
+www.apple.com
+cloudflare.com
+www.cloudflare.com
+amazon.com
+www.amazon.com
+facebook.com
+instagram.com
+youtube.com
+x.com
+twitter.com
+wikipedia.org
+github.com
+yahoo.com
+bing.com
+duckduckgo.com
+zoom.us
+netflix.com
+gstatic.com
+googleapis.com
+android.com
+play.google.com
+akamai.com
+fastly.com
+steamserver.net
+cmp2-fra1.steamserver.net
+gaijinent.com
+
+# --- Public DNS over HTTPS/TLS names (test if the name itself resolves/connects) ---
+dns.google
+one.one.one.one
+cloudflare-dns.com
+dns.quad9.net
