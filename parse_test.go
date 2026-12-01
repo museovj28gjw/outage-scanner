@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
@@ -822,5 +823,217 @@ func TestFinishSavesVerdictsAndTag(t *testing.T) {
 	}
 	if !verdicts["timeout"] || !verdicts["hijacked"] || !verdicts["clean"] {
 		t.Fatalf("verdicts file missing a verdict: %v", verdicts)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Menu input parsing (v4): the menu must never crash on bad input —
+// every answer is parsed with a default, and 0 / Enter / EOF means back.
+// ---------------------------------------------------------------------------
+
+func TestParseMenuChoice(t *testing.T) {
+	if n, ok := parseMenuChoice("3", 15); !ok || n != 3 {
+		t.Fatalf("parseMenuChoice(\"3\") = %d, %v, want 3, true", n, ok)
+	}
+	if n, ok := parseMenuChoice("0", 15); !ok || n != 0 {
+		t.Fatalf("parseMenuChoice(\"0\") = %d, %v, want 0, true (0 = exit)", n, ok)
+	}
+	if n, ok := parseMenuChoice(" 7 ", 15); !ok || n != 7 {
+		t.Fatalf("parseMenuChoice(\" 7 \") = %d, %v, want 7, true", n, ok)
+	}
+	for _, bad := range []string{"", "abc", "-1", "16", "1.5", "3x"} {
+		if _, ok := parseMenuChoice(bad, 15); ok {
+			t.Fatalf("parseMenuChoice(%q) must be invalid", bad)
+		}
+	}
+}
+
+func TestParseMenuInt(t *testing.T) {
+	// Empty input keeps the default (press Enter).
+	if n, ok := parseMenuInt("", 200, 0, 10000); !ok || n != 200 {
+		t.Fatalf("parseMenuInt(\"\") = %d, %v, want 200, true", n, ok)
+	}
+	if n, ok := parseMenuInt("5", 200, 0, 10000); !ok || n != 5 {
+		t.Fatalf("parseMenuInt(\"5\") = %d, %v, want 5, true", n, ok)
+	}
+	for _, bad := range []string{"abc", "-1", "10001", "2.5"} {
+		if _, ok := parseMenuInt(bad, 200, 0, 10000); ok {
+			t.Fatalf("parseMenuInt(%q) must be invalid", bad)
+		}
+	}
+}
+
+// newTestMenu builds a menuState reading from s (no terminal needed).
+func newTestMenu(s string) *menuState {
+	return &menuState{
+		reader: bufio.NewReader(strings.NewReader(s)),
+		cfg:    scanConfig{workers: 10, timeout: time.Second, out: "results", dataDir: "data"},
+	}
+}
+
+func TestMenuAskChoice(t *testing.T) {
+	m := newTestMenu("2\n")
+	if n := m.askChoice("Pick", []string{"a", "b", "c"}); n != 2 {
+		t.Fatalf("askChoice = %d, want 2", n)
+	}
+	// Invalid input asks again instead of crashing or exiting.
+	m = newTestMenu("xx\n99\n1\n")
+	if n := m.askChoice("Pick", []string{"a", "b"}); n != 1 {
+		t.Fatalf("askChoice after bad input = %d, want 1", n)
+	}
+	// Typing 0 exits, empty input exits, EOF exits.
+	m = newTestMenu("0\n")
+	if n := m.askChoice("Pick", []string{"a", "b"}); n != 0 {
+		t.Fatalf("askChoice(\"0\") = %d, want 0", n)
+	}
+	m = newTestMenu("\n")
+	if n := m.askChoice("Pick", []string{"a", "b"}); n != 0 {
+		t.Fatalf("askChoice(\"\") = %d, want 0", n)
+	}
+	m = newTestMenu("")
+	if n := m.askChoice("Pick", []string{"a", "b"}); n != 0 || !m.eof {
+		t.Fatalf("askChoice(EOF) = %d eof=%v, want 0/true", n, m.eof)
+	}
+}
+
+func TestMenuAskIntAndBool(t *testing.T) {
+	m := newTestMenu("\n")
+	if n := m.askInt("Rate", 200, 0, 10000); n != 200 {
+		t.Fatalf("askInt(Enter) = %d, want default 200", n)
+	}
+	m = newTestMenu("50\n")
+	if n := m.askInt("Rate", 200, 0, 10000); n != 50 {
+		t.Fatalf("askInt(\"50\") = %d, want 50", n)
+	}
+	m = newTestMenu("y\n")
+	if !m.askBool("CSV?", false) {
+		t.Fatal("askBool(\"y\") must be true")
+	}
+	m = newTestMenu("\n")
+	if m.askBool("CSV?", true) != true {
+		t.Fatal("askBool(Enter) must keep the default (true)")
+	}
+	m = newTestMenu("n\n")
+	if m.askBool("CSV?", true) {
+		t.Fatal("askBool(\"n\") must be false")
+	}
+}
+
+func TestMenuPickModeTCP(t *testing.T) {
+	// Mode 1 (TCP) + Enter for the default ports 443,53,80.
+	m := newTestMenu("1\n\n")
+	jobs, check, ok := m.menuPickMode([]string{"1.2.3.4", "5.6.7.8"})
+	if !ok || check == nil {
+		t.Fatal("menuPickMode must accept TCP mode")
+	}
+	if len(jobs) != 6 { // 2 IPs x 3 ports
+		t.Fatalf("jobs = %d, want 6", len(jobs))
+	}
+	// Mode 4 (QUIC) needs an SNI answer too.
+	m = newTestMenu("4\n\n")
+	jobs, check, ok = m.menuPickMode([]string{"1.2.3.4"})
+	if !ok || check == nil || len(jobs) != 1 || jobs[0].port != 443 {
+		t.Fatalf("menuPickMode QUIC: ok=%v jobs=%v", ok, jobs)
+	}
+	// EOF backs out instead of building jobs.
+	m = newTestMenu("")
+	if _, _, ok := m.menuPickMode([]string{"1.2.3.4"}); ok {
+		t.Fatal("menuPickMode on EOF must return ok=false")
+	}
+}
+
+func TestIsTerminalFile(t *testing.T) {
+	// A regular file is never a terminal.
+	dir := t.TempDir()
+	p := filepath.Join(dir, "in.txt")
+	if err := os.WriteFile(p, []byte("x\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if isTerminalFile(f) {
+		t.Fatal("a regular file must not count as a terminal")
+	}
+}
+
+func TestRunDiffError(t *testing.T) {
+	// Missing files must return an error — the menu prints it and
+	// goes back to the list instead of the program exiting.
+	if err := runDiff("no-such-old.json", "no-such-new.json"); err == nil {
+		t.Fatal("runDiff with missing files must return an error")
+	}
+	dir := t.TempDir()
+	oldP := filepath.Join(dir, "old.json")
+	newP := filepath.Join(dir, "new.json")
+	oldRes := []Result{{IP: "1.2.3.4", Port: 443, Open: true, Mode: "tcp", Verdict: "clean"}}
+	newRes := []Result{{IP: "1.2.3.4", Port: 443, Open: false, Mode: "tcp", Verdict: "timeout"}}
+	if err := saveJSON(oldP, oldRes); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveJSON(newP, newRes); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDiff(oldP, newP); err != nil {
+		t.Fatalf("runDiff on two valid files: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// resolveDataDir (menu fix): the installed data folder is found even
+// when the program runs from a directory without ./data.
+// ---------------------------------------------------------------------------
+
+func TestResolveDataDir(t *testing.T) {
+	// An explicit -data always wins.
+	if d := resolveDataDir("/somewhere/else", true); d != "/somewhere/else" {
+		t.Fatalf("explicit -data: got %q, want %q", d, "/somewhere/else")
+	}
+	orig := installedDataDir
+	defer func() { installedDataDir = orig }()
+
+	// A fake installed location with a data dir inside it.
+	install := t.TempDir()
+	installedDataDir = filepath.Join(install, "data")
+	if err := os.MkdirAll(installedDataDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("local data wins", func(t *testing.T) {
+		work := t.TempDir()
+		if err := os.Mkdir(filepath.Join(work, "data"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(work)
+		if d := resolveDataDir("data", false); d != "data" {
+			t.Fatalf("./data present: got %q, want %q", d, "data")
+		}
+	})
+
+	t.Run("installed location fallback", func(t *testing.T) {
+		t.Chdir(t.TempDir()) // no ./data here
+		if d := resolveDataDir("data", false); d != installedDataDir {
+			t.Fatalf("no ./data: got %q, want %q", d, installedDataDir)
+		}
+	})
+
+	t.Run("nothing exists", func(t *testing.T) {
+		installedDataDir = filepath.Join(t.TempDir(), "missing")
+		t.Chdir(t.TempDir()) // no ./data here either
+		if d := resolveDataDir("data", false); d != "data" {
+			t.Fatalf("nothing exists: got %q, want %q", d, "data")
+		}
+	})
+}
+
+func TestParseMenuChoicePersianDigits(t *testing.T) {
+	// Persian digits type the same as Latin ones (the prompt is Persian).
+	if n, ok := parseMenuChoice("۳", 7); !ok || n != 3 {
+		t.Fatalf("parseMenuChoice(\"۳\") = %d, %v, want 3, true", n, ok)
+	}
+	if n, ok := parseMenuInt("۵", 200, 0, 10000); !ok || n != 5 {
+		t.Fatalf("parseMenuInt(\"۵\") = %d, %v, want 5, true", n, ok)
 	}
 }

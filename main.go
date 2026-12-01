@@ -65,12 +65,14 @@ import (
 	mrand "math/rand"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -147,14 +149,32 @@ func main() {
 	tagFlag := flag.String("tag", "", "label for this scan (e.g. foreign-server), saved in results.json")
 	dns2Flag := flag.String("dns2", "", "second probe domain for resolver sweeps (accuracy: a resolver must answer both), e.g. cloudflare.com")
 	diffFlag := flag.String("diff", "", "diff mode: compare two results files, e.g. -diff old.json,new.json (no scan, just the changes)")
+	// --- menu flag ---
+	menuFlag := flag.Bool("menu", false, "interactive menu: every scan from a numbered list, no other flags needed (also starts with no flags at all)")
 	flag.Parse()
 
-	// Which flags did the user actually set? If none, show the menu.
+	// -menu always opens the menu. With no flags at all the menu opens
+	// too — but only when stdin is a real terminal (typing the bare
+	// binary name in an SSH session, e.g. just `outage-scanner`).
+	// Piped / non-terminal stdin with no flags is almost certainly a
+	// mistake, so print usage instead of waiting on a dead input.
 	setFlags := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
-	if len(setFlags) == 0 {
-		runMenu(*dataFlag)
+	// Resolve the data folder once: explicit -data wins, else ./data,
+	// else the installed location. Both the menu and the flags use it.
+	dataDir := resolveDataDir(*dataFlag, setFlags["data"])
+	if *menuFlag {
+		runMenu(dataDir)
 		return
+	}
+	if len(setFlags) == 0 {
+		if stdinIsTerminal() {
+			runMenu(dataDir)
+			return
+		}
+		fmt.Fprintln(os.Stderr, "no scan flags given and stdin is not a terminal — nothing to do.")
+		flag.Usage()
+		os.Exit(2)
 	}
 
 	cfg := scanConfig{
@@ -164,7 +184,7 @@ func main() {
 		out:     *outFlag,
 		csvOut:  *csvFlag,
 		yes:     *yesFlag,
-		dataDir: *dataFlag,
+		dataDir: dataDir,
 		tag:     *tagFlag,
 	}
 
@@ -174,7 +194,9 @@ func main() {
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 			fatalf("-diff needs two files: -diff old.json,new.json")
 		}
-		runDiff(parts[0], parts[1])
+		if err := runDiff(parts[0], parts[1]); err != nil {
+			fatalf("%v", err)
+		}
 		return
 	}
 
@@ -253,11 +275,6 @@ func main() {
 		if err != nil {
 			fatalf("bad -qtypes: %v", err)
 		}
-		controls := strings.Split(*controlFlag, ",")
-		control := resolveControl(domain, controls, cfg.timeout)
-		if !control.ok {
-			fmt.Printf("warning: control resolvers %v did not answer — verdicts will be 'open-unverified'\n", controls)
-		}
 		ips, bad, err := loadIPList(*resolversFlag)
 		if err != nil {
 			fatalf("cannot read resolvers file %q: %v", *resolversFlag, err)
@@ -265,59 +282,18 @@ func main() {
 		if bad > 0 {
 			fmt.Printf("warning: skipped %d invalid lines in %s\n", bad, *resolversFlag)
 		}
-		dc := deepDNSConfig{domain: domain, qtypes: qtypes, controls: controls, timeout: cfg.timeout}
-		jobs := make([]job, 0, len(ips))
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
-		}
 		fmt.Printf("mode=dns-sweep file=%s resolvers=%d domain=%s qtypes=%s workers=%d timeout=%s rate=%d/s dot=%v doh=%v\n",
-			*resolversFlag, len(jobs), domain, *qtypesFlag, cfg.workers, cfg.timeout, cfg.rate, *dotFlag, *dohFlag)
-		guardSize(len(jobs), cfg)
-		open, all := runJobsCollect(jobs, cfg, dnsDeepChecker(dc, control))
-		printVerdicts(all)
-		printFastest(open, 10)
-		total := len(jobs)
-		// Optional DoT / DoH on the same IPs.
-		if *dotFlag {
-			fmt.Println("--- DoT (853) ---")
-			dotJobs := make([]job, 0, len(ips))
-			for _, ip := range ips {
-				dotJobs = append(dotJobs, job{ip: ip, port: 853, domain: domain})
-			}
-			dotCheck := func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, cfg.timeout) }
-			o2, a2 := runJobsCollect(dotJobs, cfg, dotCheck)
-			printVerdicts(a2)
-			open = append(open, o2...)
-			all = append(all, a2...)
-			total += len(dotJobs)
+			*resolversFlag, len(ips), domain, *qtypesFlag, cfg.workers, cfg.timeout, cfg.rate, *dotFlag, *dohFlag)
+		guardSize(len(ips), cfg)
+		opts := resolverSweepOptions{
+			domain:   domain,
+			dns2:     *dns2Flag,
+			qtypes:   qtypes,
+			controls: strings.Split(*controlFlag, ","),
+			dot:      *dotFlag,
+			doh:      *dohFlag,
 		}
-		if *dohFlag {
-			fmt.Println("--- DoH (443) ---")
-			dohJobs := make([]job, 0, len(ips))
-			for _, ip := range ips {
-				dohJobs = append(dohJobs, job{ip: ip, port: 443, domain: domain})
-			}
-			dohCheck := func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, cfg.timeout) }
-			o2, a2 := runJobsCollect(dohJobs, cfg, dohCheck)
-			printVerdicts(a2)
-			open = append(open, o2...)
-			all = append(all, a2...)
-			total += len(dohJobs)
-		}
-		// Second probe domain (v4, -dns2): the same resolvers against a
-		// second domain. A resolver that hijacks one domain but not the
-		// other is suspicious; two domains make the verdicts more accurate.
-		if *dns2Flag != "" {
-			fmt.Printf("--- Second probe domain: %s ---\n", *dns2Flag)
-			control2 := resolveControl(*dns2Flag, controls, cfg.timeout)
-			dc2 := dc
-			dc2.domain = *dns2Flag
-			o2, a2 := runJobsCollect(jobs, cfg, dnsDeepChecker(dc2, control2))
-			printVerdicts(a2)
-			open = append(open, o2...)
-			all = append(all, a2...)
-			total += len(jobs)
-		}
+		open, all, total := runResolverSweep(ips, opts, cfg)
 		finish(open, all, total, cfg)
 		return
 	}
@@ -347,28 +323,18 @@ func main() {
 		var open, all []Result
 		total := 0
 		if *dotFlag {
-			jobs := make([]job, 0, len(ips))
-			for _, ip := range ips {
-				jobs = append(jobs, job{ip: ip, port: 853, domain: domain})
-			}
 			fmt.Printf("mode=dot list=%s ips=%d domain=%s workers=%d timeout=%s\n", *listFlag, len(ips), domain, cfg.workers, cfg.timeout)
-			o, a := runJobsCollect(jobs, cfg, func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, cfg.timeout) })
-			printVerdicts(a)
+			o, a := runOneDotDoh(ips, domain, cfg, 853, func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, cfg.timeout) })
 			open = append(open, o...)
 			all = append(all, a...)
-			total += len(jobs)
+			total += len(ips)
 		}
 		if *dohFlag {
-			jobs := make([]job, 0, len(ips))
-			for _, ip := range ips {
-				jobs = append(jobs, job{ip: ip, port: 443, domain: domain})
-			}
 			fmt.Printf("mode=doh list=%s ips=%d domain=%s workers=%d timeout=%s\n", *listFlag, len(ips), domain, cfg.workers, cfg.timeout)
-			o, a := runJobsCollect(jobs, cfg, func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, cfg.timeout) })
-			printVerdicts(a)
+			o, a := runOneDotDoh(ips, domain, cfg, 443, func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, cfg.timeout) })
 			open = append(open, o...)
 			all = append(all, a...)
-			total += len(jobs)
+			total += len(ips)
 		}
 		finish(open, all, total, cfg)
 		return
@@ -488,10 +454,10 @@ func pickChecker(dnsDomain, sni string, timeout time.Duration) (string, checker)
 func guardSize(jobs int, cfg scanConfig) {
 	const hardLimit = 500000
 	if jobs > hardLimit && !cfg.yes {
-		fatalf("scan too big: %d checks (limit %d). Narrow the range, lower -max-ips, or pass -yes if you really mean it.", jobs, hardLimit)
+		fatalf("اسکن خیلی بزرگ است: %d بررسی (حد %d). رنج را کوچک‌تر کن، -max-ips را کم کن، یا اگر واقعاً همین را می‌خواهی -yes بده.", jobs, hardLimit)
 	}
 	if jobs > 100000 {
-		fmt.Printf("warning: large scan — %d checks. This takes a while and makes a lot of traffic.\n", jobs)
+		fmt.Printf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد و ترافیک زیادی می‌سازد.\n", jobs)
 	}
 }
 
@@ -510,29 +476,29 @@ func finish(open, all []Result, total int, cfg scanConfig) {
 			all[i].Tag = cfg.tag
 		}
 	}
-	fmt.Printf("\nDone: %d checks, %d open.\n", total, len(open))
+	fmt.Printf("\nتمام شد: %d بررسی، %d باز.\n", total, len(open))
 	if err := saveText(cfg.out+".txt", open); err != nil {
-		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+".txt", err)
+		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+".txt", err)
 	}
 	if err := saveJSON(cfg.out+".json", open); err != nil {
-		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+".json", err)
+		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+".json", err)
 	}
-	fmt.Printf("Saved open results to %s.txt and %s.json\n", cfg.out, cfg.out)
+	fmt.Printf("نتیجه‌های باز در %s.txt و %s.json ذخیره شد\n", cfg.out, cfg.out)
 	if err := saveJSON(cfg.out+"-verdicts.json", all); err != nil {
-		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+"-verdicts.json", err)
+		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+"-verdicts.json", err)
 	} else {
-		fmt.Printf("Saved all %d verdicts to %s-verdicts.json\n", len(all), cfg.out)
+		fmt.Printf("همه‌ی %d رأی در %s-verdicts.json ذخیره شد\n", len(all), cfg.out)
 	}
 	if cfg.csvOut {
 		if err := saveCSV(cfg.out+".csv", open); err != nil {
-			fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+".csv", err)
+			fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+".csv", err)
 		} else {
-			fmt.Printf("Saved open results to %s.csv\n", cfg.out)
+			fmt.Printf("نتیجه‌های باز در %s.csv ذخیره شد\n", cfg.out)
 		}
 		if err := saveCSV(cfg.out+"-verdicts.csv", all); err != nil {
-			fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+"-verdicts.csv", err)
+			fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+"-verdicts.csv", err)
 		} else {
-			fmt.Printf("Saved all verdicts to %s-verdicts.csv\n", cfg.out)
+			fmt.Printf("همه‌ی رأی‌ها در %s-verdicts.csv ذخیره شد\n", cfg.out)
 		}
 	}
 }
@@ -989,14 +955,16 @@ func loadResultsJSON(path string) ([]Result, error) {
 // prints what changed since the first run: newly open, newly closed,
 // and verdict changes (e.g. clean -> hijacked). Results are keyed by
 // ip:port:mode so the same target is compared with itself.
-func runDiff(oldPath, newPath string) {
+// It returns an error instead of exiting, so the menu can report a bad
+// file and go back to the list (the CLI turns the error into fatalf).
+func runDiff(oldPath, newPath string) error {
 	oldRes, err := loadResultsJSON(oldPath)
 	if err != nil {
-		fatalf("cannot read %s: %v", oldPath, err)
+		return fmt.Errorf("cannot read %s: %v", oldPath, err)
 	}
 	newRes, err := loadResultsJSON(newPath)
 	if err != nil {
-		fatalf("cannot read %s: %v", newPath, err)
+		return fmt.Errorf("cannot read %s: %v", newPath, err)
 	}
 	type key struct {
 		ip   string
@@ -1076,6 +1044,84 @@ func runDiff(oldPath, newPath string) {
 			fmt.Printf("  - %s:%d [%s] %s\n", r.IP, r.Port, r.Mode, r.Verdict)
 		}
 	}
+	return nil
+}
+
+// resolverSweepOptions holds the knobs for a deep resolver sweep.
+type resolverSweepOptions struct {
+	domain   string
+	dns2     string // second probe domain (v4), "" = none
+	qtypes   []uint16
+	controls []string
+	dot      bool // also test DoT on 853 for the same IPs
+	doh      bool // also test DoH on 443 for the same IPs
+}
+
+// runResolverSweep runs the deep resolver sweep (v3/v4) over ips: A +
+// AAAA (+ qtypes) with EDNS/DO, a wildcard-hijack probe, verdicts
+// against the trusted control resolvers, optional DoT / DoH on the same
+// IPs, and an optional second probe domain. It is the same code the
+// -resolvers flag uses — the menu calls it too, so a sweep behaves
+// identically from the menu and from the command line.
+func runResolverSweep(ips []string, opts resolverSweepOptions, cfg scanConfig) ([]Result, []Result, int) {
+	control := resolveControl(opts.domain, opts.controls, cfg.timeout)
+	if !control.ok {
+		fmt.Printf("warning: control resolvers %v did not answer — verdicts will be 'open-unverified'\n", opts.controls)
+	}
+	dc := deepDNSConfig{domain: opts.domain, qtypes: opts.qtypes, controls: opts.controls, timeout: cfg.timeout}
+	jobs := make([]job, 0, len(ips))
+	for _, ip := range ips {
+		jobs = append(jobs, job{ip: ip, port: 53, domain: opts.domain})
+	}
+	open, all := runJobsCollect(jobs, cfg, dnsDeepChecker(dc, control))
+	printVerdicts(all)
+	printFastest(open, 10)
+	total := len(jobs)
+	// Optional DoT / DoH on the same IPs.
+	if opts.dot {
+		fmt.Println("--- DoT (853) ---")
+		dotCheck := func(j job) Result { return checkDoT(j.ip, opts.domain, opts.qtypes, control, cfg.timeout) }
+		o2, a2 := runOneDotDoh(ips, opts.domain, cfg, 853, dotCheck)
+		open = append(open, o2...)
+		all = append(all, a2...)
+		total += len(ips)
+	}
+	if opts.doh {
+		fmt.Println("--- DoH (443) ---")
+		dohCheck := func(j job) Result { return checkDoH(j.ip, opts.domain, opts.qtypes, control, cfg.timeout) }
+		o2, a2 := runOneDotDoh(ips, opts.domain, cfg, 443, dohCheck)
+		open = append(open, o2...)
+		all = append(all, a2...)
+		total += len(ips)
+	}
+	// Second probe domain (v4, -dns2): the same resolvers against a
+	// second domain. A resolver that hijacks one domain but not the
+	// other is suspicious; two domains make the verdicts more accurate.
+	if opts.dns2 != "" {
+		fmt.Printf("--- Second probe domain: %s ---\n", opts.dns2)
+		control2 := resolveControl(opts.dns2, opts.controls, cfg.timeout)
+		dc2 := dc
+		dc2.domain = opts.dns2
+		o2, a2 := runJobsCollect(jobs, cfg, dnsDeepChecker(dc2, control2))
+		printVerdicts(a2)
+		open = append(open, o2...)
+		all = append(all, a2...)
+		total += len(jobs)
+	}
+	return open, all, total
+}
+
+// runOneDotDoh runs one DoT (port 853) or DoH (port 443) pass over ips
+// with the given per-job check, and prints the verdict counts.
+// Shared by the -dot / -doh flags, the resolver sweep and the menu.
+func runOneDotDoh(ips []string, domain string, cfg scanConfig, port int, check checker) ([]Result, []Result) {
+	jobs := make([]job, 0, len(ips))
+	for _, ip := range ips {
+		jobs = append(jobs, job{ip: ip, port: port, domain: domain})
+	}
+	open, all := runJobsCollect(jobs, cfg, check)
+	printVerdicts(all)
+	return open, all
 }
 
 // countOpen counts open results in a slice.
@@ -2988,6 +3034,76 @@ func saveCSV(path string, open []Result) error {
 	return nil
 }
 
+// installedDataDir is where the installer puts the data files
+// (/usr/local/share/outage-scanner/data). A package var so tests
+// can point it at a temp dir.
+var installedDataDir = "/usr/local/share/outage-scanner/data"
+
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+// resolveDataDir picks the data folder: an explicit -data wins; then
+// ./data next to where the program runs; then the installed location;
+// otherwise fall back to "data" (and the first file read will say
+// plainly where it looked and how to fix it).
+func resolveDataDir(explicit string, wasSet bool) string {
+	if wasSet {
+		return explicit
+	}
+	if dirExists("data") {
+		return "data"
+	}
+	if dirExists(installedDataDir) {
+		return installedDataDir
+	}
+	return "data"
+}
+
+// dataErrText explains a missing data file in plain Persian: which
+// file was not found, and the two fixes (run from the data folder,
+// or pass -data with the folder).
+func dataErrText(path string, err error) string {
+	return fmt.Sprintf("فایل %s پیدا نشد (%v) — پوشه‌ی دیتا را پیدا نکردم؛ از پوشه‌ی دیتا اجرا کن یا با -data مسیرش را بده", path, err)
+}
+
+// toLatinDigits turns Persian and Arabic-Indic digits into ASCII
+// digits, so typing ۳ works the same as typing 3.
+func toLatinDigits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= '۰' && r <= '۹':
+			b.WriteRune('0' + (r - '۰'))
+		case r >= '٠' && r <= '٩':
+			b.WriteRune('0' + (r - '٠'))
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// toPersianDigits turns ASCII digits into Persian digits, for
+// prompts shown to the user (e.g. انتخاب [۰-۷]).
+func toPersianDigits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune('۰' + (r - '0'))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// faNum renders n with Persian digits.
+func faNum(n int) string {
+	return toPersianDigits(strconv.Itoa(n))
+}
+
 // dataPath joins the data dir and a file name.
 func dataPath(dir, name string) string {
 	return filepath.Join(dir, name)
@@ -2997,13 +3113,56 @@ func dataPath(dir, name string) string {
 // Interactive menu (runs when the binary is started with no flags)
 // ---------------------------------------------------------------------------
 
+// isTerminalFile reports whether f is a character device (a real
+// terminal), as opposed to a pipe or a regular file.
+func isTerminalFile(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+// stdinIsTerminal reports whether stdin is a real terminal (an SSH
+// session), as opposed to a pipe or a file. The menu only starts
+// automatically when it is — typing the bare binary name in SSH.
+func stdinIsTerminal() bool {
+	return isTerminalFile(os.Stdin)
+}
+
+// parseMenuChoice parses one menu answer: 0 = exit/back, 1..max = an
+// item. The second value is false for anything that is not a number
+// in range (so the menu can ask again instead of crashing).
+func parseMenuChoice(s string, max int) (int, bool) {
+	n, err := strconv.Atoi(toLatinDigits(strings.TrimSpace(s)))
+	if err != nil || n < 0 || n > max {
+		return 0, false
+	}
+	return n, true
+}
+
+// parseMenuInt parses a number with a default and bounds: an empty
+// answer means "keep the default" (press Enter), anything else must
+// be a number inside [min, max].
+func parseMenuInt(s string, def, min, max int) (int, bool) {
+	s = toLatinDigits(strings.TrimSpace(s))
+	if s == "" {
+		return def, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < min || n > max {
+		return 0, false
+	}
+	return n, true
+}
+
 type menuState struct {
 	reader   *bufio.Reader
 	dataDir  string
-	computer bool // running on a personal computer (small scans only)
-	inIran   bool // server location (only meaningful when !computer)
-	csvOut   bool
-	eof      bool // stdin closed — stop the menu
+	cfg      scanConfig // output prefix, tag, CSV, rate, workers, timeout
+	computer bool       // running on a personal computer (small scans only)
+	inIran   bool       // server location (only meaningful when !computer)
+	eof      bool       // stdin closed — stop the menu
 }
 
 func (m *menuState) readLine() string {
@@ -3014,25 +3173,25 @@ func (m *menuState) readLine() string {
 	return strings.TrimSpace(line)
 }
 
-// askChoice prints a numbered list and returns the chosen number (1-based).
-// Returns 0 on EOF or empty input (means "back / exit").
+// askChoice prints a numbered list and returns the chosen number.
+// 0 means exit/back (typing 0, Enter on an empty line, or EOF).
 func (m *menuState) askChoice(title string, options []string) int {
 	fmt.Println()
 	fmt.Println(title)
 	for i, o := range options {
 		fmt.Printf("  %d) %s\n", i+1, o)
 	}
+	fmt.Println("  0) بازگشت")
 	for {
-		fmt.Print("انتخاب / choose [number]: ")
+		fmt.Printf("انتخاب [%s-%s]: ", faNum(0), faNum(len(options)))
 		s := m.readLine()
 		if m.eof || s == "" {
 			return 0
 		}
-		n, err := strconv.Atoi(s)
-		if err == nil && n >= 1 && n <= len(options) {
+		if n, ok := parseMenuChoice(s, len(options)); ok {
 			return n
 		}
-		fmt.Printf("Please type a number 1-%d.\n", len(options))
+		fmt.Printf("عدد %s تا %s را بنویس.\n", faNum(0), faNum(len(options)))
 	}
 }
 
@@ -3040,14 +3199,13 @@ func (m *menuState) askInt(prompt string, def, min, max int) int {
 	for {
 		fmt.Printf("%s [%d]: ", prompt, def)
 		s := m.readLine()
-		if m.eof || s == "" {
+		if m.eof {
 			return def
 		}
-		n, err := strconv.Atoi(s)
-		if err == nil && n >= min && n <= max {
+		if n, ok := parseMenuInt(s, def, min, max); ok {
 			return n
 		}
-		fmt.Printf("Please type a number %d-%d.\n", min, max)
+		fmt.Printf("عدد %s تا %s را بنویس (یا اینتر برای %s).\n", faNum(min), faNum(max), faNum(def))
 	}
 }
 
@@ -3060,55 +3218,83 @@ func (m *menuState) askString(prompt, def string) string {
 	return s
 }
 
-func (m *menuState) confirm(prompt string) bool {
-	fmt.Printf("%s [y/N]: ", prompt)
+// askBool asks a yes/no question with a default (Enter keeps it).
+func (m *menuState) askBool(prompt string, def bool) bool {
+	defWord := "خیر"
+	if def {
+		defWord = "بله"
+	}
+	fmt.Printf("%s (بله/خیر، پیش‌فرض: %s): ", prompt, defWord)
 	s := strings.ToLower(m.readLine())
-	return s == "y" || s == "yes" || s == "بله"
+	if m.eof || s == "" {
+		return def
+	}
+	switch s {
+	case "y", "yes", "بله", "ب", "آره":
+		return true
+	case "n", "no", "خیر", "خ", "نه":
+		return false
+	default:
+		return def
+	}
+}
+
+func (m *menuState) confirm(prompt string) bool {
+	return m.askBool(prompt, false)
 }
 
 func runMenu(dataDir string) {
 	m := &menuState{reader: bufio.NewReader(os.Stdin), dataDir: dataDir}
+	// Ctrl+C exits the menu cleanly instead of dying mid-scan.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		fmt.Println("\nخداحافظ.")
+		os.Exit(0)
+	}()
+	defer signal.Stop(sigCh)
+
 	fmt.Println("==================================================")
-	fmt.Println("  outage-scanner v3 — اسکنر قطعی اینترنت")
-	fmt.Println("  Find what still works during an outage:")
-	fmt.Println("  IPs, DNS resolvers, SNIs and sites.")
+	fmt.Println("  outage-scanner v4 — اسکنر قطعی اینترنت")
+	fmt.Println("  توی قطعی اینترنت چی هنوز کار می‌کند؟")
+	fmt.Println("  IP، DNS، SNI و سایت.")
+	fmt.Println("  همه‌ی اسکن‌ها از همین منو انجام می‌شود.")
 	fmt.Println("==================================================")
-	fmt.Println("WARNING: only scan ranges you own or are allowed to test.")
-	fmt.Println("هشدار: فقط رنج‌هایی را اسکن کنید که اجازه تست آن را دارید.")
+	fmt.Println("هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری.")
 
 	// --- Q1: where is this running? ---
-	loc := m.askChoice("Where is this running? / این برنامه کجاست؟", []string{
-		"On a server / روی سرور",
-		"On my own computer / روی کامپیوتر خودم",
+	loc := m.askChoice("این برنامه کجا اجرا می‌شود؟", []string{
+		"روی سرور",
+		"روی کامپیوتر خودم",
 	})
 	if loc == 0 {
-		fmt.Println("Bye.")
+		fmt.Println("خداحافظ.")
 		return
 	}
 	m.computer = loc == 2
 	if m.computer {
 		fmt.Println()
-		fmt.Println("On a computer: only SMALL and QUICK scans here.")
-		fmt.Println("Big sweeps (thousands of IPs/resolvers) need a server.")
-		fmt.Println("روی کامپیوتر: فقط اسکن‌های کوچک و سریع. اسکن بزرگ مال سرور است.")
+		fmt.Println("روی کامپیوتر: فقط اسکن‌های کوچک و سریع.")
+		fmt.Println("اسکن بزرگ مال سرور است.")
 	} else {
 		// --- Q2: server in Iran or abroad? ---
-		where := m.askChoice("Is the server in Iran or abroad? / سرور ایران است یا خارج؟", []string{
-			"Iran / ایران  (outbound view: what can Iran reach?)",
-			"Abroad / خارج  (inbound view: which Iran IPs answer the outside?)",
+		where := m.askChoice("سرور کجاست؟", []string{
+			"ایران — از ایران به بیرون نگاه می‌کنیم",
+			"خارج — از بیرون به IPهای ایران نگاه می‌کنیم",
 		})
 		if where == 0 {
-			fmt.Println("Bye.")
+			fmt.Println("خداحافظ.")
 			return
 		}
 		m.inIran = where == 1
 		fmt.Println()
 		if m.inIran {
-			fmt.Println("Plan: OUTBOUND view — test which foreign sites, resolvers")
-			fmt.Println("and SNIs are reachable FROM Iran, and scan Iran ranges.")
+			fmt.Println("نما: از داخل ایران به بیرون — کدام سایت‌ها، ریزالورها")
+			fmt.Println("و SNIهای خارجی از ایران در دسترس‌اند.")
 		} else {
-			fmt.Println("Plan: INBOUND view — scan Iran ranges from outside,")
-			fmt.Println("test Iran resolvers from outside, test SNIs on Iran IPs.")
+			fmt.Println("نما: از بیرون به ایران — رنج‌های ایران را اسکن می‌کنیم،")
+			fmt.Println("ریزالورهای ایران را از بیرون تست می‌کنیم، و SNI را روی IPهای ایران تست می‌کنیم.")
 		}
 	}
 
@@ -3116,25 +3302,21 @@ func runMenu(dataDir string) {
 	if m.computer {
 		workers = 20
 	}
-	cfg := scanConfig{workers: workers, timeout: 2 * time.Second, out: "results", dataDir: dataDir}
+	m.cfg = scanConfig{workers: workers, timeout: 2 * time.Second, out: "results", dataDir: dataDir}
 
 	// --- scan menu loop ---
 	for {
-		choice := m.askChoice("What do you want to scan? / چه چیزی را اسکن کنم؟", []string{
-			"Quick check — sites + a few resolvers / بررسی سریع",
-			"DNS resolver sweep — deep hijack check of data/resolvers.txt",
-			"SNI scan — test SNI names against target IPs",
-			"TCP scan of Iran ranges — sampled, never the whole country",
-			"Full sweep — everything above (takes a while)",
-			"Custom CIDR scan — TCP, DNS or SNI on one range",
-			"Re-check last open results (results.json)",
-			"Subdomain bug-host scan — find SNI candidates for a domain",
-			"Reverse IP — which sites share one IP (SNI fronting candidates)",
-			"QUIC probe — UDP/443 reachability on target IPs",
-			"Exit / خروج",
+		choice := m.askChoice("چه کاری انجام بدهم؟", []string{
+			"بررسی سریع — سایت‌ها + چند ریزالور",
+			"تست DNS — بررسی عمیق ریزالورها (DoT و DoH هم همین‌جا پرسیده می‌شود)",
+			"بررسی سایت‌ها — TCP و TLS و HTTP GET (QUIC هم می‌شود)",
+			"اسکن SNI — یک SNI یا یک لیست، روی IPهای هدف",
+			"اسکن TCP — رنج‌های ایران (نمونه‌ای) یا CIDR دلخواه",
+			"تست QUIC — پروب UDP/443 روی IPهای هدف",
+			"تنظیمات — فایل خروجی، برچسب، CSV، سرعت، ورکر، تایم‌اوت",
 		})
-		if choice == 0 || choice == 11 {
-			fmt.Println("Bye.")
+		if choice == 0 {
+			fmt.Println("خداحافظ.")
 			return
 		}
 		if m.eof {
@@ -3142,50 +3324,42 @@ func runMenu(dataDir string) {
 		}
 		switch choice {
 		case 1:
-			m.menuQuickCheck(cfg)
+			m.menuQuickCheck()
 		case 2:
-			m.menuResolverSweep(cfg)
+			m.menuResolverSweep()
 		case 3:
-			m.menuSNIScan(cfg)
+			m.menuSiteCheck()
 		case 4:
-			m.menuRangesScan(cfg)
+			m.menuSNIScan()
 		case 5:
-			m.menuFullSweep(cfg)
+			m.menuTCPScan()
 		case 6:
-			m.menuCustomCIDR(cfg)
+			m.menuQUIC()
 		case 7:
-			m.menuRecheck(cfg)
-		case 8:
-			m.menuSubdomains(cfg)
-		case 9:
-			m.menuReverse(cfg)
-		case 10:
-			m.menuQUIC(cfg)
+			m.menuSettings()
 		}
 		if m.eof {
 			return
 		}
-		// Ask once whether to also save CSV from now on.
-		if !m.csvOut && m.confirm("Also save a CSV file next time? / دفعه بعد CSV هم ذخیره شود؟") {
-			m.csvOut = true
-			cfg.csvOut = true
-		}
+		// finish() already printed the short summary (تمام شد: N بررسی،
+		// M باز) and where the files were saved — loop back to the menu.
 	}
 }
 
 // menuQuickCheck: sites + the first 100 resolvers.
-func (m *menuState) menuQuickCheck(cfg scanConfig) {
+func (m *menuState) menuQuickCheck() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- Quick check / بررسی سریع ---")
+	fmt.Println("--- بررسی سریع ---")
 	sitesFile := dataPath(m.dataDir, "sites.txt")
 	domains, err := loadDomains(sitesFile)
 	if err != nil {
-		fmt.Printf("cannot read %s: %v (run from the project folder?)\n", sitesFile, err)
+		fmt.Println(dataErrText(sitesFile, err))
 		return
 	}
-	fmt.Printf("Testing %d sites...\n", len(domains))
+	fmt.Printf("دارم %d سایت را تست می‌کنم...\n", len(domains))
 	open, siteAll, total := runSiteScan(domains, cfg, checkSite)
-	fmt.Printf("Sites: %d checks, %d open.\n", total, len(open))
+	fmt.Printf("سایت‌ها: %d بررسی، %d باز.\n", total, len(open))
 	all := append([]Result{}, open...)
 	allVerdicts := append([]Result{}, siteAll...)
 	resTotal := 0
@@ -3193,7 +3367,7 @@ func (m *menuState) menuQuickCheck(cfg scanConfig) {
 	resFile := dataPath(m.dataDir, "resolvers.txt")
 	ips, _, err := loadIPList(resFile)
 	if err != nil {
-		fmt.Printf("cannot read %s: %v\n", resFile, err)
+		fmt.Println(dataErrText(resFile, err))
 	} else {
 		n := 100
 		if m.computer {
@@ -3203,13 +3377,13 @@ func (m *menuState) menuQuickCheck(cfg scanConfig) {
 			n = len(ips)
 		}
 		domain := "google.com"
-		fmt.Printf("Testing the first %d resolvers with %s...\n", n, domain)
+		fmt.Printf("دارم %d ریزالور اول را با %s تست می‌کنم...\n", n, domain)
 		jobs := make([]job, 0, n)
 		for _, ip := range ips[:n] {
 			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
 		}
 		o2, a2, t2 := runJobs(jobs, cfg, dnsChecker(cfg.timeout))
-		fmt.Printf("Resolvers: %d checks, %d open.\n", t2, len(o2))
+		fmt.Printf("ریزالورها: %d بررسی، %d باز.\n", t2, len(o2))
 		all = append(all, o2...)
 		allVerdicts = append(allVerdicts, a2...)
 		resTotal = t2
@@ -3217,81 +3391,297 @@ func (m *menuState) menuQuickCheck(cfg scanConfig) {
 	finish(all, allVerdicts, total+resTotal, cfg)
 }
 
-// menuResolverSweep: the whole resolvers file, deep hijack check, rate limit.
-func (m *menuState) menuResolverSweep(cfg scanConfig) {
+// menuResolverSweep: the whole resolvers file, deep hijack check, with
+// optional DoT / DoH on the same IPs and a second probe domain.
+// It calls runResolverSweep — the same code the -resolvers flag uses.
+func (m *menuState) menuResolverSweep() {
 	fmt.Println()
-	fmt.Println("--- DNS resolver sweep (deep check) ---")
-	fmt.Println("Each resolver gets A + AAAA + a wildcard-hijack probe, and its")
-	fmt.Println("answers are compared with trusted controls (8.8.8.8, 1.1.1.1).")
-	resFile := dataPath(m.dataDir, "resolvers.txt")
+	fmt.Println("--- تست DNS (بررسی عمیق) ---")
+	fmt.Println("هر ریزالور A و AAAA و یک تست هایجک می‌گیرد و جوابش")
+	fmt.Println("با ریزالورهای مطمئن (8.8.8.8 و 1.1.1.1) مقایسه می‌شود.")
+	resFile := m.askString("فایل ریزالورها", dataPath(m.dataDir, "resolvers.txt"))
 	ips, bad, err := loadIPList(resFile)
 	if err != nil {
-		fmt.Printf("cannot read %s: %v\n", resFile, err)
+		fmt.Println(dataErrText(resFile, err))
 		return
 	}
 	if bad > 0 {
-		fmt.Printf("warning: skipped %d invalid lines\n", bad)
+		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
 	}
-	fmt.Printf("The file has %d resolvers. A full sweep takes a while.\n", len(ips))
+	fmt.Printf("فایل %d ریزالور دارد. اسکن کامل کمی طول می‌کشد.\n", len(ips))
 	if m.computer {
-		fmt.Println("On a computer this is NOT recommended — use a server.")
-		if !m.confirm("Really run the full sweep here?") {
+		fmt.Println("روی کامپیوتر توصیه نمی‌شود — از سرور استفاده کن.")
+		if !m.confirm("واقعاً همین‌جا اسکن کامل را اجرا کنم؟") {
 			return
 		}
 	}
-	domain := m.askString("Probe domain (example.com has one stable answer — best for hijack detection)", "example.com")
-	rate := m.askInt("Rate limit, checks per second (0 = unlimited; 200 is polite)", 200, 0, 10000)
-	cfg2 := cfg
-	cfg2.rate = rate
-	control := resolveControl(domain, []string{"8.8.8.8", "1.1.1.1"}, cfg2.timeout)
-	if !control.ok {
-		fmt.Println("warning: control resolvers did not answer — verdicts will be 'open-unverified'")
+	domain := m.askString("دامنه‌ی تست (example.com جواب ثابت دارد و برای تشخیص هایجک بهترین است)", "example.com")
+	qtypesStr := m.askString("نوع رکوردهای DNS (با کاما جدا کن)", "A,AAAA")
+	qtypes, err := parseQtypes(qtypesStr)
+	if err != nil {
+		fmt.Printf("نوع رکورد خراب است: %v\n", err)
+		return
 	}
-	dc := deepDNSConfig{domain: domain, qtypes: []uint16{1, 28}, controls: []string{"8.8.8.8", "1.1.1.1"}, timeout: cfg2.timeout}
-	jobs := make([]job, 0, len(ips))
-	for _, ip := range ips {
-		jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
+	dot := m.askBool("DoT هم تست شود؟ (DNS روی TLS، پورت 853)", false)
+	doh := m.askBool("DoH هم تست شود؟ (DNS روی HTTPS، پورت 443)", false)
+	dns2 := m.askString("دامنه‌ی دوم برای تست (خالی = هیچ‌کدام)", "")
+	rate := m.askInt("حد سرعت، بررسی در ثانیه (۰ = نامحدود؛ ۲۰۰ مؤدبانه است)", 200, 0, 10000)
+	cfg := m.cfg
+	cfg.rate = rate
+	opts := resolverSweepOptions{
+		domain:   domain,
+		dns2:     dns2,
+		qtypes:   qtypes,
+		controls: []string{"8.8.8.8", "1.1.1.1"},
+		dot:      dot,
+		doh:      doh,
 	}
-	open, all := runJobsCollect(jobs, cfg2, dnsDeepChecker(dc, control))
-	printVerdicts(all)
-	printFastest(open, 10)
-	finish(open, all, len(jobs), cfg2)
+	open, all, total := runResolverSweep(ips, opts, cfg)
+	finish(open, all, total, cfg)
+}
+
+// menuSiteCheck: test every domain in a sites file — resolve it, then
+// TCP+TLS on 443 plus a real HTTP GET (or a QUIC probe with -quic's
+// behaviour). Same code the -sites flag uses.
+func (m *menuState) menuSiteCheck() {
+	fmt.Println()
+	fmt.Println("--- بررسی سایت‌ها ---")
+	fmt.Println("هر دامنه اول resolve می‌شود، بعد TCP 443 و TLS با")
+	fmt.Println("همان دامنه به‌عنوان SNI تست می‌شود و یک HTTP GET واقعی")
+	fmt.Println("انجام می‌شود (فقط handshake ثابت نمی‌کند صفحه باز می‌شود).")
+	sitesFile := m.askString("فایل سایت‌ها", dataPath(m.dataDir, "sites.txt"))
+	domains, err := loadDomains(sitesFile)
+	if err != nil {
+		fmt.Println(dataErrText(sitesFile, err))
+		return
+	}
+	quic := m.askBool("به‌جای TCP و TLS از QUIC استفاده شود؟ (UDP/443)", false)
+	check := checkSite
+	mode := "site"
+	if quic {
+		check = checkSiteQUIC
+		mode = "site-quic"
+	}
+	fmt.Printf("حالت=%s فایل=%s دامنه‌ها=%d ورکر=%d تایم‌اوت=%s\n", mode, sitesFile, len(domains), m.cfg.workers, m.cfg.timeout)
+	open, all, total := runSiteScan(domains, m.cfg, check)
+	finish(open, all, total, m.cfg)
+}
+
+// menuDotDoh: DoT (853) and/or DoH (443) on a list of IPs, with a real
+// DNS query and the same control verdicts as the sweep.
+// Same code the -dot / -doh flags use.
+func (m *menuState) menuDotDoh() {
+	fmt.Println()
+	fmt.Println("--- تست DoT و DoH ---")
+	fmt.Println("پرس‌وجوی واقعی DNS روی TLS (پورت 853) و روی HTTPS")
+	fmt.Println("(پورت 443)، با رأی در برابر ریزالورهای مطمئن.")
+	listFile := m.askString("فایل لیست IP", dataPath(m.dataDir, "resolvers.txt"))
+	ips, bad, err := loadIPList(listFile)
+	if err != nil {
+		fmt.Println(dataErrText(listFile, err))
+		return
+	}
+	if bad > 0 {
+		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
+	}
+	domain := m.askString("دامنه‌ی تست", "example.com")
+	qtypesStr := m.askString("نوع رکوردهای DNS (با کاما جدا کن)", "A,AAAA")
+	qtypes, err := parseQtypes(qtypesStr)
+	if err != nil {
+		fmt.Printf("نوع رکورد خراب است: %v\n", err)
+		return
+	}
+	dot := m.askBool("DoT تست شود؟ (پورت 853)", true)
+	doh := m.askBool("DoH تست شود؟ (پورت 443)", true)
+	if !dot && !doh {
+		fmt.Println("چیزی برای تست نیست — DoT یا DoH (یا هر دو) را انتخاب کن.")
+		return
+	}
+	control := resolveControl(domain, []string{"8.8.8.8", "1.1.1.1"}, m.cfg.timeout)
+	var open, all []Result
+	total := 0
+	if dot {
+		fmt.Printf("حالت=DoT لیست=%s تعداد IP=%d دامنه=%s ورکر=%d تایم‌اوت=%s\n", listFile, len(ips), domain, m.cfg.workers, m.cfg.timeout)
+		o, a := runOneDotDoh(ips, domain, m.cfg, 853, func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, m.cfg.timeout) })
+		open = append(open, o...)
+		all = append(all, a...)
+		total += len(ips)
+	}
+	if doh {
+		fmt.Printf("حالت=DoH لیست=%s تعداد IP=%d دامنه=%s ورکر=%d تایم‌اوت=%s\n", listFile, len(ips), domain, m.cfg.workers, m.cfg.timeout)
+		o, a := runOneDotDoh(ips, domain, m.cfg, 443, func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, m.cfg.timeout) })
+		open = append(open, o...)
+		all = append(all, a...)
+		total += len(ips)
+	}
+	finish(open, all, total, m.cfg)
+}
+
+// menuPickMode asks which check to run on ips and builds the jobs.
+// It is shared by the custom-CIDR and IP-list scans, so both offer
+// the same four modes (TCP, DNS, SNI, QUIC). Returns false when the
+// user backed out (choice 0 / EOF).
+func (m *menuState) menuPickMode(ips []string) ([]job, checker, bool) {
+	mode := m.askChoice("حالت", []string{
+		"TCP — تست پورت‌ها",
+		"DNS — تست ریزالور با یک دامنه",
+		"SNI — تست SNI با TLS روی پورت 443",
+		"QUIC — پروب QUIC روی UDP/443",
+	})
+	if mode == 0 {
+		return nil, nil, false
+	}
+	var jobs []job
+	var check checker
+	switch mode {
+	case 1:
+		portsStr := m.askString("پورت‌ها", "443,53,80")
+		ports, err := parsePorts(portsStr)
+		if err != nil {
+			fmt.Printf("پورت خراب است: %v\n", err)
+			return nil, nil, false
+		}
+		for _, ip := range ips {
+			for _, p := range ports {
+				jobs = append(jobs, job{ip: ip, port: p})
+			}
+		}
+		check = tcpChecker(m.cfg.timeout)
+	case 2:
+		domain := m.askString("دامنه برای پرسیدن", "google.com")
+		for _, ip := range ips {
+			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
+		}
+		check = dnsChecker(m.cfg.timeout)
+	case 3:
+		sni := m.askString("نام SNI", "www.google.com")
+		for _, ip := range ips {
+			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
+		}
+		check = sniChecker(m.cfg.timeout)
+	case 4:
+		sni := m.askString("SNI برای QUIC ClientHello", "www.google.com")
+		for _, ip := range ips {
+			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
+		}
+		check = func(j job) Result { return checkQUIC(j.ip, j.sni, m.cfg.timeout) }
+	}
+	return jobs, check, true
+}
+
+// menuListScan: TCP / DNS / SNI / QUIC on every IP in a list file.
+func (m *menuState) menuListScan() {
+	fmt.Println()
+	fmt.Println("--- اسکن لیست IP ---")
+	path := m.askString("فایل لیست IP (هر خط یک IP)", dataPath(m.dataDir, "resolvers.txt"))
+	ips, bad, err := loadIPList(path)
+	if err != nil {
+		fmt.Println(dataErrText(path, err))
+		return
+	}
+	if bad > 0 {
+		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
+	}
+	fmt.Printf("لیست=%s تعداد IP=%d\n", path, len(ips))
+	jobs, check, ok := m.menuPickMode(ips)
+	if !ok {
+		return
+	}
+	guardSize(len(jobs), m.cfg)
+	open, all, total := runJobs(jobs, m.cfg, check)
+	finish(open, all, total, m.cfg)
+}
+
+// menuDiff: compare two results files and print what changed.
+func (m *menuState) menuDiff() {
+	fmt.Println()
+	fmt.Println("--- مقایسه‌ی دو فایل نتیجه ---")
+	fmt.Println("باز شدن‌های جدید، بسته شدن‌های جدید و تغییر رأی‌ها")
+	fmt.Println("را نشان می‌دهد (مثلاً تمیز به هایجک‌شده) بین دو اجرا.")
+	oldPath := m.askString("فایل نتیجه‌ی قدیمی", "results.json")
+	newPath := m.askString("فایل نتیجه‌ی جدید", "results-new.json")
+	if err := runDiff(oldPath, newPath); err != nil {
+		fmt.Printf("مقایسه نشد: %v\n", err)
+		return
+	}
+	fmt.Println("مقایسه بالا ذخیره شد (اسکنی انجام نشد).")
+}
+
+// menuSettings: change the output prefix, tag, CSV, rate, workers and
+// timeout used by the next scans in this menu session.
+func (m *menuState) menuSettings() {
+	fmt.Println()
+	fmt.Println("--- تنظیمات ---")
+	fmt.Printf("فعلی: خروجی=%q برچسب=%q ‏CSV=%v سرعت=%d در ثانیه ورکر=%d تایم‌اوت=%s\n",
+		m.cfg.out, m.cfg.tag, m.cfg.csvOut, m.cfg.rate, m.cfg.workers, m.cfg.timeout)
+	fmt.Println("(روی هر خط اینتر بزن تا همان مقدار بماند.)")
+	m.cfg.out = m.askString("پیشوند فایل خروجی", m.cfg.out)
+	m.cfg.tag = m.askString("برچسب روی نتیجه‌ها (خالی = بدون برچسب)", m.cfg.tag)
+	m.cfg.csvOut = m.askBool("فایل CSV هم ذخیره شود؟", m.cfg.csvOut)
+	m.cfg.rate = m.askInt("حد سرعت، بررسی در ثانیه (۰ = نامحدود)", m.cfg.rate, 0, 100000)
+	m.cfg.workers = m.askInt("ورکر (بررسی‌های موازی)", m.cfg.workers, 1, 1000)
+	to := m.askString("تایم‌اوت هر بررسی (مثلاً 2s یا 500ms)", m.cfg.timeout.String())
+	if d, err := time.ParseDuration(to); err == nil && d > 0 {
+		m.cfg.timeout = d
+	} else {
+		fmt.Printf("تایم‌اوت %q خراب است — همان %s می‌ماند\n", to, m.cfg.timeout)
+	}
+	fmt.Printf("ذخیره شد: خروجی=%q برچسب=%q ‏CSV=%v سرعت=%d در ثانیه ورکر=%d تایم‌اوت=%s\n",
+		m.cfg.out, m.cfg.tag, m.cfg.csvOut, m.cfg.rate, m.cfg.workers, m.cfg.timeout)
 }
 
 // menuSNIScan: pick an SNI (or several) and target IPs.
-func (m *menuState) menuSNIScan(cfg scanConfig) {
+func (m *menuState) menuSNIScan() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- SNI scan ---")
+	fmt.Println("--- اسکن SNI ---")
+	how := m.askChoice("یک SNI یا یک لیست کامل؟", []string{
+		"یک SNI — از data/sni-candidates.txt انتخاب کن یا خودم بنویسم",
+		"فایل لیست SNI — همه‌ی نام‌های data/sni-candidates.txt تست شوند",
+	})
+	if how == 0 {
+		return
+	}
 	sniFile := dataPath(m.dataDir, "sni-candidates.txt")
-	cands, _ := loadDomains(sniFile)
 	var snis []string
-	if len(cands) > 0 {
-		opts := append([]string{}, cands...)
-		opts = append(opts, "Type my own SNI / خودم می‌نویسم")
-		pick := m.askChoice("Which SNI? / کدام SNI؟", opts)
-		if pick == 0 {
+	if how == 2 {
+		list, err := loadDomains(sniFile)
+		if err != nil {
+			fmt.Println(dataErrText(sniFile, err))
 			return
 		}
-		if pick == len(opts) {
-			snis = []string{m.askString("SNI name", "www.google.com")}
-		} else {
-			snis = []string{cands[pick-1]}
-		}
+		snis = list
+		fmt.Printf("دارم %d نام SNI را از %s تست می‌کنم.\n", len(snis), sniFile)
 	} else {
-		snis = []string{m.askString("SNI name", "www.google.com")}
+		cands, _ := loadDomains(sniFile)
+		if len(cands) > 0 {
+			opts := append([]string{}, cands...)
+			opts = append(opts, "خودم می‌نویسم")
+			pick := m.askChoice("کدام SNI؟", opts)
+			if pick == 0 {
+				return
+			}
+			if pick == len(opts) {
+				snis = []string{m.askString("نام SNI", "www.google.com")}
+			} else {
+				snis = []string{cands[pick-1]}
+			}
+		} else {
+			snis = []string{m.askString("نام SNI", "www.google.com")}
+		}
 	}
 	var defTargets string
 	if m.computer || m.inIran {
 		// Outbound view: handshake to well-known foreign IPs with this SNI.
 		defTargets = "1.1.1.1/32,8.8.8.8/32,9.9.9.9/32"
-		fmt.Println("Outbound test: TLS handshake to well-known IPs with this SNI.")
+		fmt.Println("تست از داخل: TLS handshake به IPهای معروف با این SNI.")
 	} else {
 		// Inbound view: test Iran IPs with this SNI.
 		defTargets = "2.57.3.0/24"
-		fmt.Println("Inbound test: TLS handshake to Iran IPs with this SNI.")
-		fmt.Println("(default is the first range in data/iran-ranges.txt — change it to a range you may test)")
+		fmt.Println("تست از بیرون: TLS handshake به IPهای ایران با این SNI.")
+		fmt.Println("(پیش‌فرض اولین رنج در data/iran-ranges.txt است — اگر می‌خواهی به رنجی که اجازه‌ی تستش را داری عوضش کن)")
 	}
-	raw := m.askString("Target CIDR(s), comma-separated", defTargets)
+	raw := m.askString("CIDR هدف (با کاما جدا کن)", defTargets)
 	var ips []string
 	for _, c := range strings.Split(raw, ",") {
 		c = strings.TrimSpace(c)
@@ -3300,13 +3690,13 @@ func (m *menuState) menuSNIScan(cfg scanConfig) {
 		}
 		expanded, err := expandCIDR(c)
 		if err != nil {
-			fmt.Printf("bad CIDR %q: %v\n", c, err)
+			fmt.Printf("CIDR خراب است %q: %v\n", c, err)
 			return
 		}
 		ips = append(ips, expanded...)
 	}
 	if len(ips) > 65536 {
-		fmt.Printf("range too big: %d IPs (max 65536).\n", len(ips))
+		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
 		return
 	}
 	var jobs []job
@@ -3315,35 +3705,55 @@ func (m *menuState) menuSNIScan(cfg scanConfig) {
 			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
 		}
 	}
-	fmt.Printf("SNI=%v targets=%d\n", snis, len(ips))
+	fmt.Printf("SNI=%v هدف‌ها=%d\n", snis, len(ips))
 	open, all, total := runJobs(jobs, cfg, sniChecker(cfg.timeout))
 	finish(open, all, total, cfg)
 }
 
-// menuRangesScan: sampled TCP scan of the Iran ranges file.
-func (m *menuState) menuRangesScan(cfg scanConfig) {
+// menuTCPScan: TCP scan — Iran ranges (sampled) or a custom CIDR,
+// in one item: first ask which range, then run that scan.
+func (m *menuState) menuTCPScan() {
 	fmt.Println()
-	fmt.Println("--- TCP scan of Iran ranges (sampled) ---")
+	fmt.Println("--- اسکن TCP ---")
+	which := m.askChoice("کدام رنج؟", []string{
+		"رنج‌های ایران — نمونه‌ای، نه همه‌ی کشور",
+		"CIDR دلخواه — یک رنج که خودم می‌دهم",
+	})
+	if which == 0 {
+		return
+	}
+	if which == 1 {
+		m.menuRangesScan()
+	} else {
+		m.menuCustomCIDR()
+	}
+}
+
+// menuRangesScan: sampled TCP scan of the Iran ranges file.
+func (m *menuState) menuRangesScan() {
+	cfg := m.cfg
+	fmt.Println()
+	fmt.Println("--- اسکن TCP رنج‌های ایران (نمونه‌ای) ---")
 	rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
-	fmt.Println("The full file has ~10.8 million IPs. We NEVER scan all of it.")
-	fmt.Println("The sample comes from BOTH ENDS of each range (use -shuffle")
-	fmt.Println("on the command line to randomize the sample).")
+	fmt.Println("کل فایل حدود ۱۰٫۸ میلیون IP دارد. ما هیچ‌وقت همه را اسکن نمی‌کنیم.")
+	fmt.Println("نمونه از هر دو سر هر رنج برداشته می‌شود.")
 	maxDef := 1000
 	maxAllowed := 100000
 	if m.computer {
 		maxDef = 200
 		maxAllowed = 500
 	}
-	maxIPs := m.askInt("How many IPs to sample? / چند IP؟", maxDef, 1, maxAllowed)
-	portsStr := m.askString("Ports", "443,53,80")
+	maxIPs := m.askInt("چند IP نمونه بردارم؟", maxDef, 1, maxAllowed)
+	shuffle := m.askBool("نمونه قاطی شود؟", false)
+	portsStr := m.askString("پورت‌ها", "443,53,80")
 	ports, err := parsePorts(portsStr)
 	if err != nil {
-		fmt.Printf("bad ports: %v\n", err)
+		fmt.Printf("پورت خراب است: %v\n", err)
 		return
 	}
-	ips, err := sampleRanges(rangesFile, maxIPs, false)
+	ips, err := sampleRanges(rangesFile, maxIPs, shuffle)
 	if err != nil {
-		fmt.Printf("cannot read %s: %v\n", rangesFile, err)
+		fmt.Println(dataErrText(rangesFile, err))
 		return
 	}
 	var jobs []job
@@ -3352,18 +3762,19 @@ func (m *menuState) menuRangesScan(cfg scanConfig) {
 			jobs = append(jobs, job{ip: ip, port: p})
 		}
 	}
-	fmt.Printf("Sampled %d IPs x %d ports = %d checks.\n", len(ips), len(ports), len(jobs))
+	fmt.Printf("%d ‏IP در %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))
 	open, all, total := runJobs(jobs, cfg, tcpChecker(cfg.timeout))
 	finish(open, all, total, cfg)
 }
 
 // menuFullSweep runs quick check + resolver sweep + SNI + ranges sample.
-func (m *menuState) menuFullSweep(cfg scanConfig) {
+func (m *menuState) menuFullSweep() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- Full sweep ---")
-	fmt.Println("This runs: quick check, full resolver sweep, SNI scan,")
-	fmt.Println("and a 1000-IP sample of the Iran ranges. It takes a while.")
-	if !m.confirm("Start the full sweep?") {
+	fmt.Println("--- اسکن کامل ---")
+	fmt.Println("این‌ها اجرا می‌شود: بررسی سریع، اسکن کامل ریزالورها، اسکن SNI،")
+	fmt.Println("و نمونه‌ی ۱۰۰۰ تایی از رنج‌های ایران. کمی طول می‌کشد.")
+	if !m.confirm("اسکن کامل را شروع کنم؟") {
 		return
 	}
 	var all, allVerdicts []Result
@@ -3417,103 +3828,74 @@ func (m *menuState) menuFullSweep(cfg scanConfig) {
 	finish(all, allVerdicts, total, cfg)
 }
 
-// menuCustomCIDR: one CIDR, any mode.
-func (m *menuState) menuCustomCIDR(cfg scanConfig) {
+// menuCustomCIDR: one CIDR, any mode (TCP, DNS, SNI or QUIC).
+func (m *menuState) menuCustomCIDR() {
 	fmt.Println()
-	fmt.Println("--- Custom CIDR scan ---")
-	cidr := m.askString("CIDR (e.g. 1.2.3.0/24 or 8.8.8.8/32)", "8.8.8.8/32")
-	mode := m.askChoice("Mode / حالت", []string{
-		"TCP — test ports",
-		"DNS — test resolvers with a domain",
-		"SNI — test a TLS SNI on port 443",
-	})
-	if mode == 0 {
-		return
-	}
+	fmt.Println("--- اسکن CIDR دلخواه ---")
+	cidr := m.askString("CIDR (مثلاً 1.2.3.0/24 یا 8.8.8.8/32)", "8.8.8.8/32")
 	ips, err := expandCIDR(cidr)
 	if err != nil {
-		fmt.Printf("bad CIDR: %v\n", err)
+		fmt.Printf("CIDR خراب است: %v\n", err)
 		return
 	}
 	if len(ips) > 65536 {
-		fmt.Printf("range too big: %d IPs (max 65536).\n", len(ips))
+		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
 		return
 	}
-	var jobs []job
-	var check checker
-	switch mode {
-	case 1:
-		portsStr := m.askString("Ports", "443,53,80")
-		ports, err := parsePorts(portsStr)
-		if err != nil {
-			fmt.Printf("bad ports: %v\n", err)
-			return
-		}
-		for _, ip := range ips {
-			for _, p := range ports {
-				jobs = append(jobs, job{ip: ip, port: p})
-			}
-		}
-		check = tcpChecker(cfg.timeout)
-	case 2:
-		domain := m.askString("Domain to query", "google.com")
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
-		}
-		check = dnsChecker(cfg.timeout)
-	case 3:
-		sni := m.askString("SNI name", "www.google.com")
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
-		}
-		check = sniChecker(cfg.timeout)
+	jobs, check, ok := m.menuPickMode(ips)
+	if !ok {
+		return
 	}
-	open, all, total := runJobs(jobs, cfg, check)
-	finish(open, all, total, cfg)
+	guardSize(len(jobs), m.cfg)
+	open, all, total := runJobs(jobs, m.cfg, check)
+	finish(open, all, total, m.cfg)
 }
 
 // menuSubdomains: find SNI bug-host candidates for one base domain.
-func (m *menuState) menuSubdomains(cfg scanConfig) {
+func (m *menuState) menuSubdomains() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- Subdomain bug-host scan ---")
-	fmt.Println("Tries common prefixes (www, api, cdn, ...) on a base domain,")
-	fmt.Println("resolves each one, and TLS-tests it as an SNI.")
-	base := m.askString("Base domain (e.g. google.com)", "google.com")
+	fmt.Println("--- اسکن ساب‌دامین (bug-host) ---")
+	fmt.Println("پیشوندهای رایج (www، api، cdn و ...) را روی یک دامنه‌ی پایه")
+	fmt.Println("امتحان می‌کند، هر کدام را resolve می‌کند و به‌عنوان SNI با TLS تست می‌کند.")
+	base := m.askString("دامنه‌ی پایه (مثلاً google.com)", "google.com")
 	prefixFile := dataPath(m.dataDir, "subdomains.txt")
 	prefixes, err := loadPrefixes(prefixFile)
 	if err != nil {
-		fmt.Printf("cannot read %s: %v\n", prefixFile, err)
+		fmt.Println(dataErrText(prefixFile, err))
 		return
 	}
-	fmt.Printf("Testing %d prefixes on %s...\n", len(prefixes), base)
+	fmt.Printf("دارم %d پیشوند را روی %s تست می‌کنم...\n", len(prefixes), base)
 	open, all, total := runSubdomainScan(base, prefixes, cfg)
-	fmt.Printf("Candidates checked: %d, open: %d.\n", total, len(open))
+	fmt.Printf("بررسی‌شده: %d، باز: %d.\n", total, len(open))
 	finish(open, all, total, cfg)
 }
 
 // menuReverse: group the sites file by resolved IP.
-func (m *menuState) menuReverse(cfg scanConfig) {
+func (m *menuState) menuReverse() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- Reverse IP ---")
-	fmt.Println("Resolves every domain in sites.txt and shows which domains")
-	fmt.Println("share one IP — an IP hosting many domains is an SNI")
-	fmt.Println("fronting candidate.")
+	fmt.Println("--- IP معکوس ---")
+	fmt.Println("هر دامنه‌ی sites.txt را resolve می‌کند و نشان می‌دهد")
+	fmt.Println("کدام دامنه‌ها یک IP مشترک دارند — IPای که دامنه‌های")
+	fmt.Println("زیادی دارد، کاندید SNI fronting است.")
 	domains, err := loadDomains(dataPath(m.dataDir, "sites.txt"))
 	if err != nil {
-		fmt.Printf("cannot read sites.txt: %v\n", err)
+		fmt.Println(dataErrText(dataPath(m.dataDir, "sites.txt"), err))
 		return
 	}
 	runReverse(domains, cfg)
 }
 
 // menuQUIC: UDP/443 QUIC probe on target IPs.
-func (m *menuState) menuQUIC(cfg scanConfig) {
+func (m *menuState) menuQUIC() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- QUIC probe (UDP/443) ---")
-	fmt.Println("Sends a QUIC Initial to each target. Any UDP reply means")
-	fmt.Println("a QUIC stack is listening there.")
-	raw := m.askString("Target CIDR(s), comma-separated", "8.8.8.8/32")
-	sni := m.askString("SNI for the QUIC ClientHello", "www.google.com")
+	fmt.Println("--- تست QUIC (UDP/443) ---")
+	fmt.Println("به هر هدف یک QUIC Initial می‌فرستد. هر جواب UDP یعنی")
+	fmt.Println("آنجا یک QUIC stack گوش می‌دهد.")
+	raw := m.askString("CIDR هدف (با کاما جدا کن)", "8.8.8.8/32")
+	sni := m.askString("SNI برای QUIC ClientHello", "www.google.com")
 	var ips []string
 	for _, c := range strings.Split(raw, ",") {
 		c = strings.TrimSpace(c)
@@ -3522,39 +3904,40 @@ func (m *menuState) menuQUIC(cfg scanConfig) {
 		}
 		expanded, err := expandCIDR(c)
 		if err != nil {
-			fmt.Printf("bad CIDR %q: %v\n", c, err)
+			fmt.Printf("CIDR خراب است %q: %v\n", c, err)
 			return
 		}
 		ips = append(ips, expanded...)
 	}
 	if len(ips) > 65536 {
-		fmt.Printf("range too big: %d IPs (max 65536).\n", len(ips))
+		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
 		return
 	}
 	var jobs []job
 	for _, ip := range ips {
 		jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
 	}
-	fmt.Printf("QUIC targets=%d sni=%s\n", len(ips), sni)
+	fmt.Printf("هدف‌های QUIC=%d ‏SNI=%s\n", len(ips), sni)
 	open, all, total := runJobs(jobs, cfg, func(j job) Result { return checkQUIC(j.ip, j.sni, cfg.timeout) })
 	finish(open, all, total, cfg)
 }
 
 // menuRecheck: test only the hosts that were open last time.
-func (m *menuState) menuRecheck(cfg scanConfig) {
+func (m *menuState) menuRecheck() {
+	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- Re-check last open results ---")
-	path := m.askString("Previous results file", "results.json")
+	fmt.Println("--- بررسی دوباره‌ی نتایج باز قبلی ---")
+	path := m.askString("فایل نتیجه‌ی قبلی", "results.json")
 	jobs, err := loadRecheck(path)
 	if err != nil {
-		fmt.Printf("cannot load %s: %v\n", path, err)
+		fmt.Printf("فایل %s خوانده نشد: %v\n", path, err)
 		return
 	}
-	fmt.Printf("Found %d previously-open targets.\n", len(jobs))
-	mode := m.askChoice("Re-check as what? / با کدام حالت؟", []string{
-		"TCP — same ports as before",
-		"DNS — ask a domain",
-		"SNI — TLS handshake with an SNI",
+	fmt.Printf("%d هدفِ قبلاً باز پیدا شد.\n", len(jobs))
+	mode := m.askChoice("با کدام حالت دوباره بررسی شود؟", []string{
+		"TCP — همان پورت‌های قبلی",
+		"DNS — پرسیدن یک دامنه",
+		"SNI — TLS handshake با یک SNI",
 	})
 	if mode == 0 {
 		return
@@ -3564,14 +3947,14 @@ func (m *menuState) menuRecheck(cfg scanConfig) {
 	case 1:
 		check = tcpChecker(cfg.timeout)
 	case 2:
-		domain := m.askString("Domain to query", "google.com")
+		domain := m.askString("دامنه برای پرسیدن", "google.com")
 		for i := range jobs {
 			jobs[i].port = 53
 			jobs[i].domain = domain
 		}
 		check = dnsChecker(cfg.timeout)
 	case 3:
-		sni := m.askString("SNI name", "www.google.com")
+		sni := m.askString("نام SNI", "www.google.com")
 		for i := range jobs {
 			jobs[i].port = 443
 			jobs[i].sni = sni
