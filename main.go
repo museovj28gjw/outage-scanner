@@ -1,7 +1,19 @@
-// outage-scanner v3 — a fast, simple network scanner.
+// outage-scanner v5 — a fast, simple network scanner.
 // Stdlib only, no external dependencies.
 //
-// What it does (v1 + v2, unchanged):
+// Only 3 features, nothing else:
+//  1. تست IP — TCP connect scan: a CIDR, or a sample from
+//     data/iran-ranges.txt. Which IPs are open (ports, 443 default).
+//  2. تست DNS — resolver sweep (data/resolvers.txt) with deep verdicts
+//     vs trusted control resolvers: clean / hijacked / filtered /
+//     refused / timeout. A + AAAA, DNSSEC flag, EDNS fallback,
+//     wildcard probe. DoT (853) and DoH (443) only as opt-in parts
+//     of the sweep, never on their own.
+//  3. اسکن SNI — TLS handshake with an SNI on target IPs, SAN-aware
+//     verdicts (match / wildcard / mismatch); SNI list mode tests
+//     many SNIs against target IPs. This is for SNI-spoofing.
+//
+// What it does:
 //  1. TCP mode (default): try to connect to each IP in a CIDR on given ports.
 //  2. DNS mode (-dns google.com): send a DNS query to each IP on port 53 (UDP)
 //     and record which IPs answer — those are working DNS resolvers.
@@ -9,31 +21,26 @@
 //     given SNI, and record which IPs complete it.
 //  4. Resolver sweep (-resolvers file): test every IP in a resolver list
 //     (data/resolvers.txt) with a DNS query.
-//  5. Site mode (-sites file): resolve each domain in data/sites.txt and
-//     test TCP 443 + TLS (SNI) on the IPs it resolves to.
-//  6. SNI list (-sni-list file): test many SNI names against target IPs.
-//  7. Ranges mode (-ranges file): sample IPs from a CIDR list file
+//  5. SNI list (-sni-list file): test many SNI names against target IPs.
+//  6. Ranges mode (-ranges file): sample IPs from a CIDR list file
 //     (data/iran-ranges.txt) — never scans the whole file by default.
-//  8. Re-check (-recheck results.json): test only previously-open results.
-//  9. Interactive menu: run with NO flags and answer the questions.
+//  7. Interactive menu: run with NO flags and answer the questions.
+//     The menu has exactly 3 items — IP, DNS, SNI — plus 0 to exit.
+//     No settings, no submenu, no setup questions up front; the
+//     Iran/abroad view is asked once, only when the SNI scan needs it.
 //
-// v3 additions (ideas borrowed from PYDNS-Scanner, BugScanX, mr-scanner,
-// OONI / Censored Planet methodology — see README "v3" section):
-//  10. Deep resolver verdicts: each resolver is compared against trusted
-//     control resolvers (8.8.8.8, 1.1.1.1) — clean / hijacked / filtered /
-//     refused / timeout — plus a random-subdomain wildcard-hijack probe,
-//     A + AAAA queries, DNSSEC (AD bit) and EDNS flags.
-//  11. DoT (-dot, port 853, real query over TLS) and DoH (-doh, port 443)
-//     probes, opt-in on sweeps.
-//  12. QUIC probe (-quic): UDP/443 QUIC Initial, any reply counts.
-//  13. Subdomain bug-host scan (-subdomains domain): common prefixes from
-//     data/subdomains.txt, resolved + TLS/SNI-tested — SNI candidates.
-//  14. Reverse IP (-reverse): which sites.txt domains share one IP.
-//  15. SAN-aware SNI verdicts (match / wildcard / mismatch).
-//  16. Bidirectional range sampling: samples come from both ends of each
-//     CIDR, so a small sample still covers the range.
+// v4 fixes kept (from the scan engine): CIDR masked to the network
+// address; IPv6 CIDR is a clear error, not a panic; the range-size
+// guard runs before building the IP list; ALL verdicts are saved;
+// stratified sampling, retry on timeout, EDNS fallback, DoH
+// status-line parsing (Go fmt.Sscanf has no %*), -tag and -dns2.
 //
-// Two views matter, and the menu asks which one you are in:
+// Output: two JSON files per scan — <out>.json (open results) and
+// <out>-verdicts.json (every verdict). Nothing else is written.
+// The data folder is found automatically (explicit -data, ./data,
+// installed location).
+//
+// Two views matter, and a scan that needs one asks once per session:
 //   - A server INSIDE Iran sees the OUTBOUND view: which foreign sites,
 //     resolvers and SNIs are still reachable FROM Iran.
 //   - A server ABROAD sees the INBOUND view: which Iran IPs answer the
@@ -46,17 +53,10 @@ package main
 
 import (
 	"bufio"
-	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/ecdh"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -67,7 +67,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -82,7 +81,7 @@ type Result struct {
 	Port      int      `json:"port"`
 	Open      bool     `json:"open"`
 	LatencyMs int64    `json:"latency_ms"`
-	Mode      string   `json:"mode"`              // "tcp", "dns", "sni" or "site"
+	Mode      string   `json:"mode"`              // "tcp", "dns" or "sni"
 	Detail    string   `json:"detail"`            // e.g. DNS answer count, TLS certificate name
 	Verdict   string   `json:"verdict,omitempty"` // v3: clean / hijacked / filtered / refused / timeout / ...
 	Answers   []string `json:"answers,omitempty"` // v3: DNS answer IPs (A + AAAA)
@@ -108,49 +107,35 @@ type scanConfig struct {
 	timeout time.Duration
 	rate    int    // max checks per second, 0 = unlimited
 	out     string // output file prefix, e.g. "results"
-	csvOut  bool
-	yes     bool // skip big-scan confirmations
+	yes     bool   // skip big-scan confirmations
 	dataDir string
 	tag     string // v4: -tag label stamped on every result
 }
 
 func main() {
-	// --- command-line flags (v1 flags unchanged) ---
+	// --- command-line flags ---
 	cidrFlag := flag.String("cidr", "8.8.8.8/32", "CIDR range to scan, e.g. 1.2.3.0/24")
 	portsFlag := flag.String("ports", "443,53,80", "comma-separated ports to try in TCP mode")
 	workersFlag := flag.Int("workers", 100, "how many IPs to test at the same time")
 	timeoutFlag := flag.Duration("timeout", 2*time.Second, "timeout per connection, e.g. 2s")
 	dnsFlag := flag.String("dns", "", "DNS mode: domain to ask each resolver, e.g. google.com")
 	sniFlag := flag.String("sni", "", "SNI mode: SNI name for TLS handshake on port 443, e.g. example.com")
-	// --- v2 flags ---
-	listFlag := flag.String("list", "", "IP list file (one IP per line) to scan instead of -cidr")
 	rangesFlag := flag.String("ranges", "", "CIDR list file to sample from, e.g. data/iran-ranges.txt")
 	maxIPsFlag := flag.Int("max-ips", 1000, "max IPs to take from -ranges (never the whole file by default)")
 	resolversFlag := flag.String("resolvers", "", "resolver sweep: file with one resolver IP per line, e.g. data/resolvers.txt")
-	sitesFlag := flag.String("sites", "", "site mode: file with one domain per line, e.g. data/sites.txt")
 	sniListFlag := flag.String("sni-list", "", "SNI mode with many names: file with one SNI per line, e.g. data/sni-candidates.txt")
-	recheckFlag := flag.String("recheck", "", "re-check only previously-open results from a results.json (or .txt) file")
 	rateFlag := flag.Int("rate", 0, "max checks per second (0 = unlimited). Use it to avoid hammering a network.")
-	outFlag := flag.String("out", "results", "output file prefix: <prefix>.txt and <prefix>.json (and .csv with -csv)")
-	csvFlag := flag.Bool("csv", false, "also write <prefix>.csv")
+	outFlag := flag.String("out", "results", "output file prefix: results.json (open) and results-verdicts.json (all verdicts)")
 	yesFlag := flag.Bool("yes", false, "skip the confirmation for very large scans")
-	dataFlag := flag.String("data", "data", "directory with the data files (iran-ranges.txt, resolvers.txt, sites.txt, ...)")
+	dataFlag := flag.String("data", "data", "directory with the data files (iran-ranges.txt, resolvers.txt, sni-candidates.txt)")
 	shuffleFlag := flag.Bool("shuffle", false, "shuffle sampled IPs from -ranges instead of taking them in order")
-	// --- v3 flags ---
 	qtypesFlag := flag.String("qtypes", "A,AAAA", "DNS record types for deep checks, e.g. A,AAAA,TXT")
 	controlFlag := flag.String("control", "8.8.8.8,1.1.1.1", "trusted control resolvers for hijack comparison")
-	dotFlag := flag.Bool("dot", false, "also test DNS-over-TLS on port 853 (sweeps and -list)")
-	dohFlag := flag.Bool("doh", false, "also test DNS-over-HTTPS on port 443 (sweeps and -list)")
-	quicFlag := flag.Bool("quic", false, "QUIC probe: send a QUIC Initial to UDP/443 instead of TCP (works with -cidr and with -sites)")
-	subdomainsFlag := flag.String("subdomains", "", "subdomain bug-host scan for a base domain, e.g. example.com")
-	subdomainsFileFlag := flag.String("subdomains-file", "", "prefix list for -subdomains (default data/subdomains.txt)")
-	reverseFlag := flag.Bool("reverse", false, "reverse IP: group -sites domains by resolved IP")
-	// --- v4 flags ---
-	tagFlag := flag.String("tag", "", "label for this scan (e.g. foreign-server), saved in results.json")
+	dotFlag := flag.Bool("dot", false, "also test DNS-over-TLS on port 853 (resolver sweeps only)")
+	dohFlag := flag.Bool("doh", false, "also test DNS-over-HTTPS on port 443 (resolver sweeps only)")
+	tagFlag := flag.String("tag", "", "label for this scan (e.g. foreign-server), saved in the results")
 	dns2Flag := flag.String("dns2", "", "second probe domain for resolver sweeps (accuracy: a resolver must answer both), e.g. cloudflare.com")
-	diffFlag := flag.String("diff", "", "diff mode: compare two results files, e.g. -diff old.json,new.json (no scan, just the changes)")
-	// --- menu flag ---
-	menuFlag := flag.Bool("menu", false, "interactive menu: every scan from a numbered list, no other flags needed (also starts with no flags at all)")
+	menuFlag := flag.Bool("menu", false, "interactive menu: the 3 scans from a numbered list, no other flags needed (also starts with no flags at all)")
 	flag.Parse()
 
 	// -menu always opens the menu. With no flags at all the menu opens
@@ -182,83 +167,9 @@ func main() {
 		timeout: *timeoutFlag,
 		rate:    *rateFlag,
 		out:     *outFlag,
-		csvOut:  *csvFlag,
 		yes:     *yesFlag,
 		dataDir: dataDir,
 		tag:     *tagFlag,
-	}
-
-	// --- diff mode (v4): compare two results files, no scan ---
-	if *diffFlag != "" {
-		parts := strings.SplitN(*diffFlag, ",", 2)
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			fatalf("-diff needs two files: -diff old.json,new.json")
-		}
-		if err := runDiff(parts[0], parts[1]); err != nil {
-			fatalf("%v", err)
-		}
-		return
-	}
-
-	// --- site mode ---
-	if *sitesFlag != "" && !*reverseFlag { // -reverse takes the -sites file instead
-		domains, err := loadDomains(*sitesFlag)
-		if err != nil {
-			fatalf("cannot read sites file %q: %v", *sitesFlag, err)
-		}
-		check := checkSite
-		mode := "site"
-		if *quicFlag {
-			check = checkSiteQUIC
-			mode = "site-quic"
-		}
-		fmt.Printf("mode=%s file=%s domains=%d workers=%d timeout=%s\n", mode, *sitesFlag, len(domains), cfg.workers, cfg.timeout)
-		open, all, total := runSiteScan(domains, cfg, check)
-		finish(open, all, total, cfg)
-		return
-	}
-
-	// --- reverse IP mode: which domains share one IP? ---
-	if *reverseFlag {
-		if *sitesFlag == "" {
-			fatalf("-reverse needs -sites <file> (domains to group by IP)")
-		}
-		domains, err := loadDomains(*sitesFlag)
-		if err != nil {
-			fatalf("cannot read sites file %q: %v", *sitesFlag, err)
-		}
-		fmt.Printf("mode=reverse file=%s domains=%d timeout=%s\n", *sitesFlag, len(domains), cfg.timeout)
-		runReverse(domains, cfg)
-		return
-	}
-
-	// --- subdomain bug-host scan ---
-	if *subdomainsFlag != "" {
-		prefixFile := *subdomainsFileFlag
-		if prefixFile == "" {
-			prefixFile = dataPath(cfg.dataDir, "subdomains.txt")
-		}
-		prefixes, err := loadPrefixes(prefixFile)
-		if err != nil {
-			fatalf("cannot read prefixes file %q: %v", prefixFile, err)
-		}
-		fmt.Printf("mode=subdomains domain=%s prefixes=%d workers=%d timeout=%s\n", *subdomainsFlag, len(prefixes), cfg.workers, cfg.timeout)
-		open, all, total := runSubdomainScan(*subdomainsFlag, prefixes, cfg)
-		finish(open, all, total, cfg)
-		return
-	}
-
-	// --- re-check mode: targets come from a previous results file ---
-	if *recheckFlag != "" {
-		jobs, err := loadRecheck(*recheckFlag)
-		if err != nil {
-			fatalf("cannot read recheck file %q: %v", *recheckFlag, err)
-		}
-		mode, check := pickChecker(*dnsFlag, *sniFlag, cfg.timeout)
-		fmt.Printf("mode=recheck+%s file=%s targets=%d workers=%d timeout=%s\n", mode, *recheckFlag, len(jobs), cfg.workers, cfg.timeout)
-		open, all, total := runJobs(jobs, cfg, check)
-		finish(open, all, total, cfg)
-		return
 	}
 
 	// --- resolver sweep mode (v3: deep verdicts against the control) ---
@@ -298,49 +209,13 @@ func main() {
 		return
 	}
 
-	// --- DoT / DoH standalone on a list file ---
+	// -dot / -doh only work inside a resolver sweep (-resolvers);
+	// there is no standalone DoT/DoH mode any more.
 	if *dotFlag || *dohFlag {
-		if *listFlag == "" {
-			fatalf("-dot / -doh need -list <file> (or use -resolvers for a sweep)")
-		}
-		domain := *dnsFlag
-		if domain == "" {
-			domain = "example.com"
-		}
-		qtypes, err := parseQtypes(*qtypesFlag)
-		if err != nil {
-			fatalf("bad -qtypes: %v", err)
-		}
-		controls := strings.Split(*controlFlag, ",")
-		control := resolveControl(domain, controls, cfg.timeout)
-		ips, bad, err := loadIPList(*listFlag)
-		if err != nil {
-			fatalf("cannot read list file %q: %v", *listFlag, err)
-		}
-		if bad > 0 {
-			fmt.Printf("warning: skipped %d invalid lines in %s\n", bad, *listFlag)
-		}
-		var open, all []Result
-		total := 0
-		if *dotFlag {
-			fmt.Printf("mode=dot list=%s ips=%d domain=%s workers=%d timeout=%s\n", *listFlag, len(ips), domain, cfg.workers, cfg.timeout)
-			o, a := runOneDotDoh(ips, domain, cfg, 853, func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, cfg.timeout) })
-			open = append(open, o...)
-			all = append(all, a...)
-			total += len(ips)
-		}
-		if *dohFlag {
-			fmt.Printf("mode=doh list=%s ips=%d domain=%s workers=%d timeout=%s\n", *listFlag, len(ips), domain, cfg.workers, cfg.timeout)
-			o, a := runOneDotDoh(ips, domain, cfg, 443, func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, cfg.timeout) })
-			open = append(open, o...)
-			all = append(all, a...)
-			total += len(ips)
-		}
-		finish(open, all, total, cfg)
-		return
+		fatalf("-dot / -doh only work with -resolvers (the DNS sweep)")
 	}
 
-	// --- build the target IP list (CIDR / list file / ranges file) ---
+	// --- build the target IP list (CIDR / ranges file) ---
 	ports, err := parsePorts(*portsFlag)
 	if err != nil {
 		fatalf("bad -ports %q: %v", *portsFlag, err)
@@ -353,12 +228,6 @@ func main() {
 			fatalf("cannot sample ranges file %q: %v", *rangesFlag, err)
 		}
 		fmt.Printf("ranges=%s sampled=%d (max-ips=%d shuffle=%v)\n", *rangesFlag, len(ips), *maxIPsFlag, *shuffleFlag)
-	case *listFlag != "":
-		ips, _, err = loadIPList(*listFlag)
-		if err != nil {
-			fatalf("cannot read list file %q: %v", *listFlag, err)
-		}
-		fmt.Printf("list=%s ips=%d\n", *listFlag, len(ips))
 	default:
 		ips, err = expandCIDR(*cidrFlag)
 		if err != nil {
@@ -373,22 +242,11 @@ func main() {
 		fatalf("no target IPs — nothing to scan")
 	}
 
-	// --- pick the check: QUIC, SNI list, single SNI, DNS, or plain TCP ---
+	// --- pick the check: SNI list, single SNI, DNS, or plain TCP ---
 	var jobs []job
 	var mode string
 	var check checker
 	switch {
-	case *quicFlag:
-		mode = "quic"
-		sni := *sniFlag
-		if sni == "" {
-			sni = "www.google.com"
-		}
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
-		}
-		fmt.Printf("mode=%s sni=%s workers=%d timeout=%s\n", mode, sni, cfg.workers, cfg.timeout)
-		check = func(j job) Result { return checkQUIC(j.ip, j.sni, cfg.timeout) }
 	case *sniListFlag != "":
 		snis, err := loadDomains(*sniListFlag)
 		if err != nil {
@@ -437,18 +295,6 @@ func fatalf(format string, args ...any) {
 	os.Exit(1)
 }
 
-// pickChecker returns the mode name and checker for recheck mode,
-// following the -dns / -sni flags (plain TCP otherwise).
-func pickChecker(dnsDomain, sni string, timeout time.Duration) (string, checker) {
-	if dnsDomain != "" {
-		return "dns", dnsChecker(timeout)
-	}
-	if sni != "" {
-		return "sni", sniChecker(timeout)
-	}
-	return "tcp", tcpChecker(timeout)
-}
-
 // guardSize refuses absurdly large scans unless -yes was given.
 // A single accidental run should never spray millions of packets.
 func guardSize(jobs int, cfg scanConfig) {
@@ -461,45 +307,34 @@ func guardSize(jobs int, cfg scanConfig) {
 	}
 }
 
-// finish prints the summary and saves the open results.
-// finish saves the OPEN results (as before) plus, new in v4, ALL results
-// with their verdicts — hijacked/filtered/refused/timeout included —
-// to <out>-verdicts.json (and <out>-verdicts.csv with -csv). The open
-// files keep their old format so existing tooling still works.
+// finish prints the short summary and saves two JSON files:
+// <out>.json with the open results, and <out>-verdicts.json with
+// EVERY verdict (open, hijacked, filtered, refused, timeout...).
+// Nothing else is written — no .txt, no CSV.
 func finish(open, all []Result, total int, cfg scanConfig) {
-	// Stamp the -tag label on every result before saving (v4).
 	if cfg.tag != "" {
-		for i := range open {
-			open[i].Tag = cfg.tag
-		}
 		for i := range all {
 			all[i].Tag = cfg.tag
 		}
+		for i := range open {
+			open[i].Tag = cfg.tag
+		}
 	}
 	fmt.Printf("\nتمام شد: %d بررسی، %d باز.\n", total, len(open))
-	if err := saveText(cfg.out+".txt", open); err != nil {
-		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+".txt", err)
+	out := cfg.out
+	if strings.TrimSpace(out) == "" {
+		out = "results"
 	}
-	if err := saveJSON(cfg.out+".json", open); err != nil {
-		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+".json", err)
-	}
-	fmt.Printf("نتیجه‌های باز در %s.txt و %s.json ذخیره شد\n", cfg.out, cfg.out)
-	if err := saveJSON(cfg.out+"-verdicts.json", all); err != nil {
-		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+"-verdicts.json", err)
+	out = strings.TrimSuffix(out, ".json")
+	if err := saveJSON(out+".json", open); err != nil {
+		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", out+".json", err)
 	} else {
-		fmt.Printf("همه‌ی %d رأی در %s-verdicts.json ذخیره شد\n", len(all), cfg.out)
+		fmt.Printf("نتیجه‌های باز (%d از %d) در %s.json ذخیره شد\n", len(open), total, out)
 	}
-	if cfg.csvOut {
-		if err := saveCSV(cfg.out+".csv", open); err != nil {
-			fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+".csv", err)
-		} else {
-			fmt.Printf("نتیجه‌های باز در %s.csv ذخیره شد\n", cfg.out)
-		}
-		if err := saveCSV(cfg.out+"-verdicts.csv", all); err != nil {
-			fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", cfg.out+"-verdicts.csv", err)
-		} else {
-			fmt.Printf("همه‌ی رأی‌ها در %s-verdicts.csv ذخیره شد\n", cfg.out)
-		}
+	if err := saveJSON(out+"-verdicts.json", all); err != nil {
+		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", out+"-verdicts.json", err)
+	} else {
+		fmt.Printf("همه‌ی %d رأی در %s-verdicts.json ذخیره شد\n", len(all), out)
 	}
 }
 
@@ -789,58 +624,6 @@ func loadDomains(path string) ([]string, error) {
 	return out, nil
 }
 
-// loadRecheck reads IPs from a previous results file (results.json or
-// results.txt) so only the previously-open hosts are tested again.
-// The check itself (TCP/DNS/SNI) comes from the flags given this time.
-func loadRecheck(path string) ([]job, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]job{}
-	add := func(ip string, port int) {
-		if net.ParseIP(ip) == nil || port < 1 || port > 65535 {
-			return
-		}
-		key := ip + ":" + strconv.Itoa(port)
-		seen[key] = job{ip: ip, port: port}
-	}
-	if strings.HasSuffix(path, ".json") {
-		var res []Result
-		if err := json.Unmarshal(data, &res); err != nil {
-			return nil, err
-		}
-		for _, r := range res {
-			add(r.IP, r.Port)
-		}
-	} else {
-		// results.txt lines look like: "8.8.8.8:443 open 15ms [tcp]"
-		re := regexp.MustCompile(`^(\d+\.\d+\.\d+\.\d+):(\d+)\s`)
-		for _, line := range strings.Split(string(data), "\n") {
-			m := re.FindStringSubmatch(strings.TrimSpace(line))
-			if m == nil {
-				continue
-			}
-			p, _ := strconv.Atoi(m[2])
-			add(m[1], p)
-		}
-	}
-	out := make([]job, 0, len(seen))
-	for _, j := range seen {
-		out = append(out, j)
-	}
-	sort.Slice(out, func(i, k int) bool {
-		if out[i].ip == out[k].ip {
-			return out[i].port < out[k].port
-		}
-		return out[i].ip < out[k].ip
-	})
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no previous results found in %s", path)
-	}
-	return out, nil
-}
-
 // parsePorts turns "443,53,80" into []int{443, 53, 80}.
 func parsePorts(s string) ([]int, error) {
 	var out []int
@@ -877,8 +660,7 @@ func runJobs(jobs []job, cfg scanConfig, check checker) ([]Result, []Result, int
 
 // rateTicker returns a tick channel that fires cfg.rate times per second
 // (the -rate limiter), or nil when -rate is not set (unlimited). The
-// returned func stops the ticker. v3 only rate-limited runJobs; site,
-// subdomain and reverse scans sent as fast as possible (item 17).
+// returned func stops the ticker.
 func rateTicker(cfg scanConfig) (<-chan time.Time, func()) {
 	if cfg.rate <= 0 {
 		return nil, func() {}
@@ -949,102 +731,6 @@ func loadResultsJSON(path string) ([]Result, error) {
 		return nil, err
 	}
 	return res, nil
-}
-
-// runDiff compares two results files (v4, -diff old.json,new.json) and
-// prints what changed since the first run: newly open, newly closed,
-// and verdict changes (e.g. clean -> hijacked). Results are keyed by
-// ip:port:mode so the same target is compared with itself.
-// It returns an error instead of exiting, so the menu can report a bad
-// file and go back to the list (the CLI turns the error into fatalf).
-func runDiff(oldPath, newPath string) error {
-	oldRes, err := loadResultsJSON(oldPath)
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %v", oldPath, err)
-	}
-	newRes, err := loadResultsJSON(newPath)
-	if err != nil {
-		return fmt.Errorf("cannot read %s: %v", newPath, err)
-	}
-	type key struct {
-		ip   string
-		port int
-		mode string
-	}
-	oldMap := map[key]Result{}
-	for _, r := range oldRes {
-		oldMap[key{r.IP, r.Port, r.Mode}] = r
-	}
-	newMap := map[key]Result{}
-	for _, r := range newRes {
-		newMap[key{r.IP, r.Port, r.Mode}] = r
-	}
-	var added, removed []Result
-	type change struct {
-		k          key
-		oldVerdict string
-		newVerdict string
-		oldOpen    bool
-		newOpen    bool
-	}
-	var changed []change
-	for k, nr := range newMap {
-		or, ok := oldMap[k]
-		if !ok {
-			added = append(added, nr)
-			continue
-		}
-		if or.Open != nr.Open || or.Verdict != nr.Verdict {
-			changed = append(changed, change{k, or.Verdict, nr.Verdict, or.Open, nr.Open})
-		}
-	}
-	for k, or := range oldMap {
-		if _, ok := newMap[k]; !ok {
-			removed = append(removed, or)
-		}
-	}
-	nNewOpen, nNewClosed := 0, 0
-	for _, r := range added {
-		if r.Open {
-			nNewOpen++
-		}
-	}
-	for _, c := range changed {
-		if c.oldOpen && !c.newOpen {
-			nNewClosed++
-		}
-		if !c.oldOpen && c.newOpen {
-			nNewOpen++
-		}
-	}
-	fmt.Printf("Diff: %s (%d results) -> %s (%d results)\n", oldPath, len(oldRes), newPath, len(newRes))
-	fmt.Printf("Summary: +%d open, -%d closed, %d verdict changes, %d gone\n", nNewOpen, nNewClosed, len(changed), len(removed))
-	if nNewOpen > 0 {
-		fmt.Println("\nNewly open:")
-		for _, r := range added {
-			if r.Open {
-				fmt.Printf("  + %s:%d [%s] %s %s\n", r.IP, r.Port, r.Mode, r.Verdict, r.Detail)
-			}
-		}
-		for _, c := range changed {
-			if !c.oldOpen && c.newOpen {
-				fmt.Printf("  + %s:%d [%s] %s (was %s)\n", c.k.ip, c.k.port, c.k.mode, c.newVerdict, c.oldVerdict)
-			}
-		}
-	}
-	if len(changed) > 0 {
-		fmt.Println("\nVerdict changed:")
-		for _, c := range changed {
-			fmt.Printf("  ~ %s:%d [%s] %s (open=%v) -> %s (open=%v)\n", c.k.ip, c.k.port, c.k.mode, c.oldVerdict, c.oldOpen, c.newVerdict, c.newOpen)
-		}
-	}
-	if len(removed) > 0 {
-		fmt.Println("\nGone (in old, not in new):")
-		for _, r := range removed {
-			fmt.Printf("  - %s:%d [%s] %s\n", r.IP, r.Port, r.Mode, r.Verdict)
-		}
-	}
-	return nil
 }
 
 // resolverSweepOptions holds the knobs for a deep resolver sweep.
@@ -1124,17 +810,6 @@ func runOneDotDoh(ips []string, domain string, cfg scanConfig, port int, check c
 	return open, all
 }
 
-// countOpen counts open results in a slice.
-func countOpen(rs []Result) int {
-	n := 0
-	for _, r := range rs {
-		if r.Open {
-			n++
-		}
-	}
-	return n
-}
-
 // printVerdicts prints a count of each verdict across ALL results
 // (open and closed), so a sweep shows clean vs hijacked vs filtered.
 func printVerdicts(all []Result) {
@@ -1191,62 +866,6 @@ func printFastest(open []Result, n int) {
 	for i, r := range list {
 		fmt.Printf("  %2d. %s  %dms  [%s]\n", i+1, r.IP, r.LatencyMs, r.Verdict)
 	}
-}
-
-// runSiteScan tests every domain with the given checker (checkSite for
-// TCP+TLS, checkSiteQUIC for QUIC) using a worker pool.
-func runSiteScan(domains []string, cfg scanConfig, check func(string, time.Duration) []Result) ([]Result, []Result, int) {
-	jobsCh := make(chan string)
-	resultsCh := make(chan []Result)
-	var wg sync.WaitGroup
-	workers := cfg.workers
-	if workers > len(domains) {
-		workers = len(domains)
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for d := range jobsCh {
-				resultsCh <- check(d, cfg.timeout)
-			}
-		}()
-	}
-	// The sender is the rate limiter: one domain per tick, if -rate is set.
-	tick, stopTick := rateTicker(cfg)
-	go func() {
-		defer stopTick()
-		for _, d := range domains {
-			if tick != nil {
-				<-tick
-			}
-			jobsCh <- d
-		}
-		close(jobsCh)
-	}()
-	go func() {
-		wg.Wait()
-		close(resultsCh)
-	}()
-
-	var open, all []Result
-	total := 0
-	for res := range resultsCh {
-		for _, r := range res {
-			total++
-			all = append(all, r)
-			if r.Open {
-				open = append(open, r)
-				fmt.Printf("OPEN  %s:%d  %dms  [%s] %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, r.Detail)
-			} else if strings.HasPrefix(r.Detail, "no DNS") {
-				fmt.Printf("DOWN  %s  [%s] %s\n", r.IP, r.Mode, r.Detail)
-			}
-		}
-	}
-	return open, all, total
 }
 
 // ---------------------------------------------------------------------------
@@ -2271,735 +1890,9 @@ func readHTTPBody(conn net.Conn) ([]byte, int, error) {
 	return body, status, nil
 }
 
-// quicVarint encodes a QUIC variable-length integer (RFC 9000 §16).
-func quicVarint(n int) []byte {
-	switch {
-	case n < 64:
-		return []byte{byte(n)}
-	case n < 16384:
-		return []byte{0x40 | byte(n>>8), byte(n)}
-	case n < 1073741824:
-		return []byte{0x80 | byte(n>>24), byte(n >> 16), byte(n >> 8), byte(n)}
-	default:
-		return []byte{0xC0, byte(n >> 56), byte(n >> 48), byte(n >> 40), byte(n >> 32), byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)}
-	}
-}
-
-// buildQUICClientHello builds a minimal TLS 1.3 ClientHello for the
-// QUIC CRYPTO frame: SNI + ALPN h3 + x25519 key share.
-func buildQUICClientHello(sni string) []byte {
-	// --- minimal TLS 1.3 ClientHello ---
-	var rnd [32]byte
-	rand.Read(rnd[:])
-	key, _ := ecdh.X25519().GenerateKey(rand.Reader)
-	var pub []byte
-	if key != nil {
-		pub = key.PublicKey().Bytes()
-	} else {
-		pub = make([]byte, 32)
-	}
-	var exts []byte
-	addExt := func(typ uint16, body []byte) {
-		exts = append(exts, byte(typ>>8), byte(typ), byte(len(body)>>8), byte(len(body)))
-		exts = append(exts, body...)
-	}
-	// server_name
-	var sn []byte
-	sn = append(sn, 0x00, 0x00) // list length (patched below)
-	sn = append(sn, 0x00)       // host type
-	sn = append(sn, byte(len(sni)>>8), byte(len(sni)))
-	sn = append(sn, sni...)
-	binary.BigEndian.PutUint16(sn[0:2], uint16(len(sn)-2))
-	addExt(0x0000, sn)
-	// supported_versions: TLS 1.3
-	addExt(0x002b, []byte{0x02, 0x03, 0x04})
-	// supported_groups: x25519
-	addExt(0x000a, []byte{0x00, 0x02, 0x00, 0x1d})
-	// key_share: x25519 + public key
-	var ks []byte
-	ks = append(ks, 0x00, 0x00) // shares length (patched below)
-	ks = append(ks, 0x00, 0x1d)
-	ks = append(ks, byte(len(pub)>>8), byte(len(pub)))
-	ks = append(ks, pub...)
-	binary.BigEndian.PutUint16(ks[0:2], uint16(len(ks)-2))
-	addExt(0x0033, ks)
-	// signature_algorithms: rsa_pss_rsae_sha256
-	addExt(0x000d, []byte{0x00, 0x02, 0x04, 0x03})
-	// ALPN: h3
-	addExt(0x0010, []byte{0x00, 0x03, 0x02, 'h', '3'})
-
-	var hello []byte
-	hello = append(hello, 0x01)             // ClientHello
-	hello = append(hello, 0x00, 0x00, 0x00) // length (patched below)
-	hello = append(hello, 0x03, 0x03)       // legacy version TLS 1.2
-	hello = append(hello, rnd[:]...)
-	hello = append(hello, 0x00)       // session id length
-	hello = append(hello, 0x00, 0x06) // cipher suites length
-	hello = append(hello, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03)
-	hello = append(hello, 0x01, 0x00) // compression methods: null
-	hello = append(hello, byte(len(exts)>>8), byte(len(exts)))
-	hello = append(hello, exts...)
-	hello[1] = byte((len(hello) - 4) >> 16)
-	hello[2] = byte((len(hello) - 4) >> 8)
-	hello[3] = byte(len(hello) - 4)
-	return hello
-}
-
-// ---------------------------------------------------------------------------
-// QUIC v1 Initial packet protection (RFC 9000 §5.2, §5.3, §5.4).
-// v3 sent the Initial UNENCRYPTED, which real servers drop silently — so
-// the probe always reported no-response. v4 encrypts it properly with
-// HKDF-SHA256 + AES-128-GCM + header protection, stdlib only.
-// ---------------------------------------------------------------------------
-
-// quicInitialSalt is the fixed RFC 9000 §5.2 salt for QUIC version 1.
-var quicInitialSalt = []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a, 0x1e, 0x88}
-
-// hkdfExtract is HKDF-Extract (RFC 5869): PRK = HMAC(salt, IKM).
-func hkdfExtract(salt, ikm []byte) []byte {
-	if salt == nil {
-		salt = make([]byte, 32)
-	}
-	h := hmac.New(sha256.New, salt)
-	h.Write(ikm)
-	return h.Sum(nil)
-}
-
-// hkdfExpand is HKDF-Expand (RFC 5869).
-func hkdfExpand(prk, info []byte, length int) []byte {
-	var out, t []byte
-	for i := byte(1); len(out) < length; i++ {
-		h := hmac.New(sha256.New, prk)
-		h.Write(t)
-		h.Write(info)
-		h.Write([]byte{i})
-		t = h.Sum(nil)
-		out = append(out, t...)
-	}
-	return out[:length]
-}
-
-// hkdfExpandLabel is HKDF-Expand-Label (RFC 8446 §7.1): the label is
-// prefixed with "tls13 " and length-prefixed with the context.
-func hkdfExpandLabel(secret []byte, label string, context []byte, length int) []byte {
-	full := "tls13 " + label
-	var info []byte
-	info = append(info, byte(length>>8), byte(length))
-	info = append(info, byte(len(full)))
-	info = append(info, full...)
-	info = append(info, byte(len(context)))
-	info = append(info, context...)
-	return hkdfExpand(secret, info, length)
-}
-
-// quicKeys holds one direction's Initial packet keys.
-type quicKeys struct {
-	key []byte // AES-128-GCM key
-	iv  []byte // 12-byte nonce base
-	hp  []byte // header protection key
-}
-
-// quicDirectionKeys derives the Initial keys for one direction
-// ("client in" or "server in") from the initial secret.
-func quicDirectionKeys(initialSecret []byte, label string) quicKeys {
-	secret := hkdfExpandLabel(initialSecret, label, nil, 32)
-	return quicKeys{
-		key: hkdfExpandLabel(secret, "quic key", nil, 16),
-		iv:  hkdfExpandLabel(secret, "quic iv", nil, 12),
-		hp:  hkdfExpandLabel(secret, "quic hp", nil, 16),
-	}
-}
-
-// quicInitialSecret derives the initial secret from the destination
-// connection ID (RFC 9000 §5.2).
-func quicInitialSecret(dcid []byte) []byte {
-	return hkdfExtract(quicInitialSalt, dcid)
-}
-
-// quicReadVarint reads one QUIC variable-length integer (RFC 9000 §16).
-// Returns the value and how many bytes it used (0 = invalid).
-func quicReadVarint(b []byte) (int, int) {
-	if len(b) == 0 {
-		return 0, 0
-	}
-	switch b[0] >> 6 {
-	case 0:
-		return int(b[0] & 0x3F), 1
-	case 1:
-		if len(b) < 2 {
-			return 0, 0
-		}
-		return int(binary.BigEndian.Uint16(b[:2]) & 0x3FFF), 2
-	case 2:
-		if len(b) < 4 {
-			return 0, 0
-		}
-		return int(binary.BigEndian.Uint32(b[:4]) & 0x3FFFFFFF), 4
-	default:
-		if len(b) < 8 {
-			return 0, 0
-		}
-		v := binary.BigEndian.Uint64(b[:8]) & 0x3FFFFFFFFFFFFFFF
-		if v > 1<<62-1 {
-			return 0, 0
-		}
-		return int(v), 8
-	}
-}
-
-// buildQUICInitial builds a real RFC 9000 QUIC v1 Initial packet for the
-// given SNI: a minimal TLS 1.3 ClientHello in a CRYPTO frame, AEAD-
-// encrypted with the client initial keys, header-protected, padded to
-// 1200 bytes. Returns the datagram and the DCID (the server derives its
-// reply keys from that DCID, so the caller needs it to verify the reply).
-func buildQUICInitial(sni string) ([]byte, []byte) {
-	hello := buildQUICClientHello(sni)
-
-	// CRYPTO frame: type 0x06, offset varint, length varint, data.
-	var payload []byte
-	payload = append(payload, 0x06)
-	payload = append(payload, quicVarint(0)...)
-	payload = append(payload, quicVarint(len(hello))...)
-	payload = append(payload, hello...)
-
-	var dcid [8]byte
-	rand.Read(dcid[:])
-	keys := quicDirectionKeys(quicInitialSecret(dcid[:]), "client in")
-
-	// Plaintext target: a 1200-byte datagram. Header before the Length
-	// field is 16 bytes; the Length varint is 2 bytes at this size;
-	// the packet number is 1 byte; the AEAD tag is 16 bytes.
-	const total = 1200
-	const pnLen = 1
-	plainLen := total - 16 - 2 - pnLen - 16
-	if len(payload) < plainLen {
-		payload = append(payload, make([]byte, plainLen-len(payload))...) // PADDING
-	}
-	// Length = packet number + encrypted payload (plaintext + tag).
-	lengthVal := pnLen + len(payload) + 16
-
-	// Header (AAD = this header, before header protection).
-	var hdr []byte
-	hdr = append(hdr, 0xC0) // long header + Initial, pn length 1
-	hdr = append(hdr, 0x00, 0x00, 0x00, 0x01)
-	hdr = append(hdr, 0x08)
-	hdr = append(hdr, dcid[:]...)
-	hdr = append(hdr, 0x00) // SCID length 0
-	hdr = append(hdr, 0x00) // token length 0
-	hdr = append(hdr, quicVarint(lengthVal)...)
-	hdr = append(hdr, 0x00) // packet number 0
-	aad := append([]byte(nil), hdr...)
-
-	// AEAD encrypt (nonce = IV, packet number is 0).
-	block, err := aes.NewCipher(keys.key)
-	if err != nil {
-		return nil, nil
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, nil
-	}
-	var nonce [12]byte
-	copy(nonce[:], keys.iv)
-	sealed := gcm.Seal(nil, nonce[:], payload, aad)
-
-	// Header protection: mask = AES-ECB(hp, first 16 bytes of ciphertext).
-	hpBlock, err := aes.NewCipher(keys.hp)
-	if err != nil {
-		return nil, nil
-	}
-	mask := make([]byte, 16)
-	hpBlock.Encrypt(mask, sealed[:16])
-	hdr[0] ^= mask[0] & 0x0F
-	hdr[len(hdr)-1] ^= mask[1] // packet number byte
-
-	pkt := append(append([]byte(nil), hdr...), sealed...)
-	return pkt, dcid[:]
-}
-
-// quicDecryptInitial tries to decrypt a QUIC Initial packet with the
-// given direction's keys. Returns the plaintext payload and true if the
-// packet is a genuine Initial (header protection removed, AEAD valid).
-func quicDecryptInitial(pkt []byte, keys quicKeys) ([]byte, bool) {
-	if len(pkt) < 20 || pkt[0]&0xF0 != 0xC0 {
-		return nil, false
-	}
-	if binary.BigEndian.Uint32(pkt[1:5]) != 1 {
-		return nil, false // not QUIC v1
-	}
-	// Walk the header to the packet number.
-	off := 5
-	if off >= len(pkt) {
-		return nil, false
-	}
-	dcidLen := int(pkt[off])
-	off++
-	off += dcidLen
-	if off >= len(pkt) {
-		return nil, false
-	}
-	scidLen := int(pkt[off])
-	off++
-	off += scidLen
-	if off >= len(pkt) {
-		return nil, false
-	}
-	tokLen, n := quicReadVarint(pkt[off:])
-	if n == 0 {
-		return nil, false
-	}
-	off += n + tokLen
-	if _, n := quicReadVarint(pkt[off:]); n == 0 {
-		return nil, false
-	} else {
-		off += n
-	}
-	pnOff := off
-	hpBlock, err := aes.NewCipher(keys.hp)
-	if err != nil {
-		return nil, false
-	}
-	// The packet-number length is hidden by header protection, so try
-	// each length: unmask the first byte and check its low 2 bits.
-	for pnLen := 1; pnLen <= 4; pnLen++ {
-		if pnOff+pnLen+16 > len(pkt) {
-			continue
-		}
-		mask := make([]byte, 16)
-		hpBlock.Encrypt(mask, pkt[pnOff+pnLen:pnOff+pnLen+16])
-		first := pkt[0] ^ (mask[0] & 0x0F)
-		if int(first&0x03)+1 != pnLen {
-			continue
-		}
-		pn := make([]byte, pnLen)
-		for i := 0; i < pnLen; i++ {
-			pn[i] = pkt[pnOff+i] ^ mask[1+i]
-		}
-		// AAD = header with protection removed.
-		aad := append([]byte(nil), pkt[:pnOff]...)
-		aad[0] = first
-		aad = append(aad, pn...)
-		var nonce [12]byte
-		copy(nonce[:], keys.iv)
-		for i := 0; i < pnLen; i++ {
-			nonce[12-pnLen+i] ^= pn[i]
-		}
-		block, err := aes.NewCipher(keys.key)
-		if err != nil {
-			return nil, false
-		}
-		gcm, err := cipher.NewGCM(block)
-		if err != nil {
-			return nil, false
-		}
-		plain, err := gcm.Open(nil, nonce[:], pkt[pnOff+pnLen:], aad)
-		if err == nil {
-			return plain, true
-		}
-		return nil, false // length matched but AEAD failed: not a valid Initial
-	}
-	return nil, false
-}
-
-// decryptQUICServerInitial reports whether pkt is a genuine server
-// Initial (decrypts with the server initial keys derived from our DCID).
-func decryptQUICServerInitial(pkt []byte, serverKeys quicKeys) bool {
-	_, ok := quicDecryptInitial(pkt, serverKeys)
-	return ok
-}
-
-// quicReplyKind classifies one UDP reply to our Initial:
-// "verified" (a server Initial that decrypts), "version-negotiation"
-// (the server wants another version — still a live QUIC stack),
-// "quic" (a long-header QUIC v1 packet we could not decrypt, e.g. a
-// Retry), or "" (not QUIC at all).
-func quicReplyKind(pkt []byte, serverKeys quicKeys) string {
-	if len(pkt) < 5 || pkt[0]&0x80 == 0 {
-		return "" // not a QUIC long-header packet
-	}
-	version := binary.BigEndian.Uint32(pkt[1:5])
-	if version == 0 {
-		return "version-negotiation"
-	}
-	if version != 1 {
-		return ""
-	}
-	if decryptQUICServerInitial(pkt, serverKeys) {
-		return "verified"
-	}
-	return "quic"
-}
-
-// checkQUIC sends a real RFC 9000 QUIC Initial to ip:443/UDP and waits
-// for a reply. A server Initial that decrypts with the server initial
-// keys is a verified QUIC stack; a Version Negotiation or any other
-// long-header QUIC packet also counts. One retry on timeout (UDP loss).
-func checkQUIC(ip, sni string, timeout time.Duration) Result {
-	start := time.Now()
-	base := Result{IP: ip, Port: 443, Mode: "quic"}
-	pkt, dcid := buildQUICInitial(sni)
-	if pkt == nil {
-		base.LatencyMs = time.Since(start).Milliseconds()
-		base.Verdict = "no-response"
-		base.Detail = "cannot build QUIC Initial"
-		return base
-	}
-	serverKeys := quicDirectionKeys(quicInitialSecret(dcid), "server in")
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(ip, "443"), timeout)
-	if err != nil {
-		base.LatencyMs = time.Since(start).Milliseconds()
-		base.Verdict = "no-response"
-		base.Detail = "cannot send QUIC Initial"
-		return base
-	}
-	defer conn.Close()
-	buf := make([]byte, 2048)
-	for attempt := 0; attempt < 2; attempt++ {
-		conn.SetDeadline(time.Now().Add(timeout))
-		if _, err := conn.Write(pkt); err != nil {
-			break
-		}
-		n, err := conn.Read(buf)
-		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && attempt == 0 {
-				continue // one retry: the Initial (or the reply) may be lost
-			}
-			break
-		}
-		base.LatencyMs = time.Since(start).Milliseconds()
-		switch kind := quicReplyKind(buf[:n], serverKeys); kind {
-		case "verified":
-			base.Open = true
-			base.Verdict = "quic-response"
-			base.Detail = fmt.Sprintf("quic Initial verified (%d bytes)", n)
-		case "version-negotiation":
-			base.Open = true
-			base.Verdict = "quic-response"
-			base.Detail = "quic version negotiation"
-		case "quic":
-			base.Open = true
-			base.Verdict = "quic-response"
-			base.Detail = fmt.Sprintf("quic reply %d bytes", n)
-		default:
-			base.Verdict = "no-response"
-			base.Detail = fmt.Sprintf("udp reply %d bytes, not QUIC", n)
-		}
-		return base
-	}
-	base.LatencyMs = time.Since(start).Milliseconds()
-	base.Verdict = "no-response"
-	base.Detail = "no UDP reply to QUIC Initial"
-	return base
-}
-
-// resolveSiteIPs resolves a domain the way site mode does (system DNS
-// + 8.8.8.8) and returns ip -> source. Empty map = nothing resolved.
-func resolveSiteIPs(domain string, timeout time.Duration) map[string]string {
-	ips := map[string]string{} // ip -> where it came from
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if sysIPs, err := net.DefaultResolver.LookupIP(ctx, "ip4", domain); err == nil {
-		for _, ip := range sysIPs {
-			ips[ip.String()] = "system"
-		}
-	}
-	if rips, _, _, err := queryDNS("8.8.8.8", domain, timeout); err == nil {
-		for _, ip := range rips {
-			if _, ok := ips[ip]; !ok {
-				ips[ip] = "8.8.8.8"
-			}
-		}
-	}
-	return ips
-}
-
-// checkSite tests one domain: resolve it (system DNS + 8.8.8.8), then
-// TCP-connect to each resolved IP on 443 and do a TLS handshake with
-// the domain as SNI. Returns one Result per resolved IP (or one DOWN
-// result if nothing resolves).
-// checkSite tests one domain: resolve it (system DNS + 8.8.8.8), then
-// connect to each resolved IP on 443 and do a TLS handshake with the
-// domain as SNI, then a real HTTP GET (item 10: v3 stopped at the
-// handshake, which does not prove the page loads). One TCP dial per IP
-// (item 16: v3 dialled twice — plain TCP, then a fresh TLS dial).
-// Returns one Result per resolved IP (or one DOWN result if nothing resolves).
-func checkSite(domain string, timeout time.Duration) []Result {
-	ips := resolveSiteIPs(domain, timeout)
-	if len(ips) == 0 {
-		return []Result{{IP: domain, Port: 443, Open: false, LatencyMs: 0, Mode: "site", Detail: "no DNS answer (system + 8.8.8.8)"}}
-	}
-	var out []Result
-	for ip, via := range ips {
-		start := time.Now()
-		detail := "domain=" + domain + " via=" + via
-		rawConn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), timeout)
-		if err != nil {
-			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "site", Detail: detail})
-			continue
-		}
-		rawConn.SetDeadline(time.Now().Add(timeout))
-		tconn := tls.Client(rawConn, &tls.Config{ServerName: domain, InsecureSkipVerify: true})
-		if err := tconn.Handshake(); err != nil {
-			rawConn.Close()
-			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "site", Detail: detail + " tls-failed"})
-			continue
-		}
-		if certs := tconn.ConnectionState().PeerCertificates; len(certs) > 0 {
-			detail += " cert=" + certs[0].Subject.CommonName
-		}
-		// Real HTTP GET: ask for / and read the status line. Any HTTP
-		// response proves the page loads; no response means it does not.
-		httpStatus := ""
-		req := "GET / HTTP/1.1\r\nHost: " + domain + "\r\nUser-Agent: outage-scanner\r\nConnection: close\r\n\r\n"
-		if _, err := tconn.Write([]byte(req)); err == nil {
-			if line, err := bufio.NewReader(tconn).ReadString('\n'); err == nil {
-				if fields := strings.Fields(line); len(fields) >= 2 {
-					httpStatus = fields[1]
-				}
-			}
-		}
-		lat := time.Since(start).Milliseconds()
-		tconn.Close()
-		if httpStatus != "" {
-			detail += " http=" + httpStatus
-			out = append(out, Result{IP: ip, Port: 443, Open: true, LatencyMs: lat, Mode: "site", Detail: detail})
-		} else {
-			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: lat, Mode: "site", Detail: detail + " http-failed"})
-		}
-	}
-	return out
-}
-
-// checkSiteQUIC is the QUIC twin of checkSite (used by -sites with
-// -quic): resolve the domain, then send a real QUIC Initial to each
-// resolved IP on 443/UDP with the domain as SNI. v3 ignored -quic in
-// site mode and silently ran the TCP+TLS check instead.
-func checkSiteQUIC(domain string, timeout time.Duration) []Result {
-	ips := resolveSiteIPs(domain, timeout)
-	if len(ips) == 0 {
-		return []Result{{IP: domain, Port: 443, Open: false, LatencyMs: 0, Mode: "site-quic", Detail: "no DNS answer (system + 8.8.8.8)"}}
-	}
-	var out []Result
-	for ip, via := range ips {
-		r := checkQUIC(ip, domain, timeout)
-		r.Mode = "site-quic"
-		r.Detail = "domain=" + domain + " via=" + via + " " + r.Detail
-		out = append(out, r)
-	}
-	return out
-}
-
-// ---------------------------------------------------------------------------
-// v3: subdomain bug-host scan + reverse IP (BugScanX ideas, stdlib only)
-// ---------------------------------------------------------------------------
-
-// subdomainCandidates builds hostnames prefix.base for each prefix.
-func subdomainCandidates(base string, prefixes []string) []string {
-	var out []string
-	for _, p := range prefixes {
-		p = strings.ToLower(strings.TrimSpace(p))
-		if p == "" || strings.HasPrefix(p, "#") {
-			continue
-		}
-		out = append(out, p+"."+base)
-	}
-	return out
-}
-
-// loadPrefixes reads one subdomain prefix per line (# = comment).
-func loadPrefixes(path string) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	var out []string
-	seen := map[string]bool{}
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.ToLower(strings.TrimSpace(sc.Text()))
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if fields := strings.Fields(line); len(fields) > 0 {
-			line = fields[0]
-		}
-		if !seen[line] {
-			seen[line] = true
-			out = append(out, line)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("no prefixes in %s", path)
-	}
-	return out, nil
-}
-
-// checkSubdomain resolves one candidate host (control + system DNS) and
-// does a TLS handshake with the host as SNI on each resolved IP. A host
-// that resolves AND completes a handshake with a matching SAN is a
-// possible SNI bug-host candidate. Hosts that resolve nowhere return nil.
-func checkSubdomain(host string, timeout time.Duration) []Result {
-	ips := map[string]string{} // ip -> where it came from
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	if sysIPs, err := net.DefaultResolver.LookupIP(ctx, "ip4", host); err == nil {
-		for _, ip := range sysIPs {
-			ips[ip.String()] = "system"
-		}
-	}
-	if rips, _, _, err := queryDNS("8.8.8.8", host, timeout); err == nil {
-		for _, ip := range rips {
-			if _, ok := ips[ip]; !ok {
-				ips[ip] = "8.8.8.8"
-			}
-		}
-	}
-	if len(ips) == 0 {
-		return nil
-	}
-	var out []Result
-	for ip, via := range ips {
-		r := checkSNI(ip, host, timeout)
-		r.Mode = "subdomain"
-		r.Detail += " host=" + host + " via=" + via
-		out = append(out, r)
-	}
-	return out
-}
-
-// runSubdomainScan tests every candidate host for a base domain.
-func runSubdomainScan(base string, prefixes []string, cfg scanConfig) ([]Result, []Result, int) {
-	hosts := subdomainCandidates(base, prefixes)
-	jobsCh := make(chan string)
-	resultsCh := make(chan []Result)
-	var wg sync.WaitGroup
-	workers := cfg.workers
-	if workers > len(hosts) {
-		workers = len(hosts)
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for h := range jobsCh {
-				resultsCh <- checkSubdomain(h, cfg.timeout)
-			}
-		}()
-	}
-	// The sender is the rate limiter: one host per tick, if -rate is set.
-	tick, stopTick := rateTicker(cfg)
-	go func() {
-		defer stopTick()
-		for _, h := range hosts {
-			if tick != nil {
-				<-tick
-			}
-			jobsCh <- h
-		}
-		close(jobsCh)
-	}()
-	go func() {
-		wg.Wait()
-		close(resultsCh)
-	}()
-	var open, all []Result
-	total := 0
-	for res := range resultsCh {
-		for _, r := range res {
-			total++
-			all = append(all, r)
-			if r.Open {
-				open = append(open, r)
-				fmt.Printf("OPEN  %s:%d  %dms  [%s] %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, r.Detail)
-			}
-		}
-	}
-	return open, all, total
-}
-
-// runReverse resolves every domain (control + system DNS) and groups the
-// domains by resolved IP. An IP that hosts many domains is an SNI
-// fronting candidate. Prints a table and saves it to <out>-reverse.txt.
-func runReverse(domains []string, cfg scanConfig) {
-	byIP := map[string][]string{}
-	byIPVia := map[string]string{}
-	tick, stopTick := rateTicker(cfg)
-	defer stopTick()
-	for _, d := range domains {
-		if tick != nil {
-			<-tick
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), cfg.timeout)
-		if sysIPs, err := net.DefaultResolver.LookupIP(ctx, "ip4", d); err == nil {
-			for _, ip := range sysIPs {
-				byIP[ip.String()] = append(byIP[ip.String()], d)
-				byIPVia[ip.String()] = "system"
-			}
-		}
-		cancel()
-		if rips, _, _, err := queryDNS("8.8.8.8", d, cfg.timeout); err == nil {
-			for _, ip := range rips {
-				found := false
-				for _, dd := range byIP[ip] {
-					if dd == d {
-						found = true
-					}
-				}
-				if !found {
-					byIP[ip] = append(byIP[ip], d)
-					byIPVia[ip] = "8.8.8.8"
-				}
-			}
-		}
-	}
-	type row struct {
-		ip      string
-		domains []string
-	}
-	var rows []row
-	for ip, ds := range byIP {
-		rows = append(rows, row{ip, dedupStrings(ds)})
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if len(rows[i].domains) != len(rows[j].domains) {
-			return len(rows[i].domains) > len(rows[j].domains)
-		}
-		return rows[i].ip < rows[j].ip
-	})
-	var b strings.Builder
-	fmt.Fprintf(&b, "Reverse IP — %d domains, %d IPs\n", len(domains), len(rows))
-	for _, r := range rows {
-		fmt.Fprintf(&b, "%s (%d domains, via %s): %s\n", r.ip, len(r.domains), byIPVia[r.ip], strings.Join(r.domains, ", "))
-	}
-	fmt.Print(b.String())
-	if err := os.WriteFile(cfg.out+"-reverse.txt", []byte(b.String()), 0644); err != nil {
-		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+"-reverse.txt", err)
-	} else {
-		fmt.Printf("Saved to %s-reverse.txt\n", cfg.out)
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------
-
-// saveText writes open results as plain text, one per line.
-func saveText(path string, open []Result) error {
-	var b strings.Builder
-	for _, r := range open {
-		fmt.Fprintf(&b, "%s:%d open %dms [%s] %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, r.Detail)
-	}
-	return os.WriteFile(path, []byte(b.String()), 0644)
-}
 
 // saveJSON writes open results as a JSON array.
 func saveJSON(path string, open []Result) error {
@@ -3011,27 +1904,6 @@ func saveJSON(path string, open []Result) error {
 		return err
 	}
 	return os.WriteFile(path, data, 0644)
-}
-
-// saveCSV writes open results as CSV: ip,port,open,latency_ms,mode,detail,
-// verdict,answers,dnssec,edns (v3 columns are empty for older modes).
-func saveCSV(path string, open []Result) error {
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w := csv.NewWriter(f)
-	defer w.Flush()
-	if err := w.Write([]string{"ip", "port", "open", "latency_ms", "mode", "detail", "verdict", "answers", "dnssec", "edns"}); err != nil {
-		return err
-	}
-	for _, r := range open {
-		if err := w.Write([]string{r.IP, strconv.Itoa(r.Port), strconv.FormatBool(r.Open), strconv.FormatInt(r.LatencyMs, 10), r.Mode, r.Detail, r.Verdict, strings.Join(r.Answers, ";"), strconv.FormatBool(r.DNSSEC), strconv.FormatBool(r.EDNS)}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // installedDataDir is where the installer puts the data files
@@ -3157,12 +2029,12 @@ func parseMenuInt(s string, def, min, max int) (int, bool) {
 }
 
 type menuState struct {
-	reader   *bufio.Reader
-	dataDir  string
-	cfg      scanConfig // output prefix, tag, CSV, rate, workers, timeout
-	computer bool       // running on a personal computer (small scans only)
-	inIran   bool       // server location (only meaningful when !computer)
-	eof      bool       // stdin closed — stop the menu
+	reader  *bufio.Reader
+	dataDir string
+	cfg     scanConfig // output prefix, tag, rate, workers, timeout
+	inIran  bool       // server location (Iran or abroad)
+	viewSet bool       // the Iran/abroad view was already asked once
+	eof     bool       // stdin closed — stop the menu
 }
 
 func (m *menuState) readLine() string {
@@ -3175,13 +2047,19 @@ func (m *menuState) readLine() string {
 
 // askChoice prints a numbered list and returns the chosen number.
 // 0 means exit/back (typing 0, Enter on an empty line, or EOF).
+// The 0 line reads "بازگشت" (back); the main menu uses askChoiceZero
+// so its 0 line reads "خروج" (exit) instead.
 func (m *menuState) askChoice(title string, options []string) int {
+	return m.askChoiceZero(title, "بازگشت", options)
+}
+
+func (m *menuState) askChoiceZero(title, zero string, options []string) int {
 	fmt.Println()
 	fmt.Println(title)
 	for i, o := range options {
 		fmt.Printf("  %d) %s\n", i+1, o)
 	}
-	fmt.Println("  0) بازگشت")
+	fmt.Printf("  0) %s\n", zero)
 	for {
 		fmt.Printf("انتخاب [%s-%s]: ", faNum(0), faNum(len(options)))
 		s := m.readLine()
@@ -3239,8 +2117,24 @@ func (m *menuState) askBool(prompt string, def bool) bool {
 	}
 }
 
-func (m *menuState) confirm(prompt string) bool {
-	return m.askBool(prompt, false)
+// askView asks once per session whether the server is in Iran or
+// abroad. Only scans that need the view call it (the SNI scan);
+// the answer is remembered, so it is never asked twice.
+// Returns false when the user backed out (0 / Enter / EOF).
+func (m *menuState) askView() bool {
+	if m.viewSet {
+		return true
+	}
+	where := m.askChoice("سرور کجاست؟", []string{
+		"ایران — از داخل به بیرون نگاه می‌کنیم",
+		"خارج — از بیرون به IPهای ایران نگاه می‌کنیم",
+	})
+	if where == 0 || m.eof {
+		return false
+	}
+	m.inIran = where == 1
+	m.viewSet = true
+	return true
 }
 
 func runMenu(dataDir string) {
@@ -3256,185 +2150,40 @@ func runMenu(dataDir string) {
 	defer signal.Stop(sigCh)
 
 	fmt.Println("==================================================")
-	fmt.Println("  outage-scanner v4 — اسکنر قطعی اینترنت")
+	fmt.Println("  outage-scanner v5 — اسکنر قطعی اینترنت")
 	fmt.Println("  توی قطعی اینترنت چی هنوز کار می‌کند؟")
-	fmt.Println("  IP، DNS، SNI و سایت.")
-	fmt.Println("  همه‌ی اسکن‌ها از همین منو انجام می‌شود.")
+	fmt.Println("  تست IP، تست DNS، اسکن SNI.")
 	fmt.Println("==================================================")
 	fmt.Println("هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری.")
 
-	// --- Q1: where is this running? ---
-	loc := m.askChoice("این برنامه کجا اجرا می‌شود؟", []string{
-		"روی سرور",
-		"روی کامپیوتر خودم",
-	})
-	if loc == 0 {
-		fmt.Println("خداحافظ.")
-		return
-	}
-	m.computer = loc == 2
-	if m.computer {
-		fmt.Println()
-		fmt.Println("روی کامپیوتر: فقط اسکن‌های کوچک و سریع.")
-		fmt.Println("اسکن بزرگ مال سرور است.")
-	} else {
-		// --- Q2: server in Iran or abroad? ---
-		where := m.askChoice("سرور کجاست؟", []string{
-			"ایران — از ایران به بیرون نگاه می‌کنیم",
-			"خارج — از بیرون به IPهای ایران نگاه می‌کنیم",
-		})
-		if where == 0 {
-			fmt.Println("خداحافظ.")
-			return
-		}
-		m.inIran = where == 1
-		fmt.Println()
-		if m.inIran {
-			fmt.Println("نما: از داخل ایران به بیرون — کدام سایت‌ها، ریزالورها")
-			fmt.Println("و SNIهای خارجی از ایران در دسترس‌اند.")
-		} else {
-			fmt.Println("نما: از بیرون به ایران — رنج‌های ایران را اسکن می‌کنیم،")
-			fmt.Println("ریزالورهای ایران را از بیرون تست می‌کنیم، و SNI را روی IPهای ایران تست می‌کنیم.")
-		}
-	}
+	// بدون پرسش اولیه: منو مستقیم باز می‌شود. سؤال ایران/خارج
+	// فقط وقتی پرسیده می‌شود که یک اسکن واقعاً به آن نیاز داشته
+	// باشد، و فقط یک بار.
+	m.cfg = scanConfig{workers: 100, timeout: 2 * time.Second, out: "results", dataDir: dataDir}
 
-	workers := 100
-	if m.computer {
-		workers = 20
-	}
-	m.cfg = scanConfig{workers: workers, timeout: 2 * time.Second, out: "results", dataDir: dataDir}
-
-	// --- scan menu loop ---
+	// منوی اصلی: فقط ۳ قابلیت. چیز دیگری نیست.
 	for {
-		choice := m.askChoice("چه کاری انجام بدهم؟", []string{
-			"بررسی سریع — سایت‌ها + چند ریزالور",
-			"تست DNS — بررسی عمیق ریزالورها (DoT و DoH هم همین‌جا پرسیده می‌شود)",
-			"بررسی سایت‌ها — TCP و TLS و HTTP GET (QUIC هم می‌شود)",
-			"اسکن SNI — یک SNI یا یک لیست، روی IPهای هدف",
-			"اسکن TCP — رنج‌های ایران (نمونه‌ای) یا CIDR دلخواه",
-			"تست QUIC — پروب UDP/443 روی IPهای هدف",
-			"تنظیمات — فایل خروجی، برچسب، CSV، سرعت، ورکر، تایم‌اوت",
-			"ابزارهای بیشتر — اسکن‌های پیشرفته",
+		choice := m.askChoiceZero("منوی اصلی", "خروج", []string{
+			"تست IP (TCP)",
+			"تست DNS",
+			"اسکن SNI",
 		})
-		if choice == 0 {
+		if choice == 0 || m.eof {
 			fmt.Println("خداحافظ.")
-			return
-		}
-		if m.eof {
 			return
 		}
 		switch choice {
 		case 1:
-			m.menuQuickCheck()
+			m.menuTCPScan()
 		case 2:
 			m.menuResolverSweep()
 		case 3:
-			m.menuSiteCheck()
-		case 4:
 			m.menuSNIScan()
-		case 5:
-			m.menuTCPScan()
-		case 6:
-			m.menuQUIC()
-		case 7:
-			m.menuSettings()
-		case 8:
-			m.menuMoreTools()
 		}
 		if m.eof {
 			return
 		}
-		// finish() already printed the short summary (تمام شد: N بررسی،
-		// M باز) and where the files were saved — loop back to the menu.
 	}
-}
-
-// menuMoreTools: the advanced tools, in a submenu — the main menu
-// stays short, and these still reuse the same functions the flags
-// call. After a tool finishes, the submenu shows again; 0 goes
-// back to the main menu.
-func (m *menuState) menuMoreTools() {
-	for {
-		choice := m.askChoice("ابزارهای بیشتر", []string{
-			"IP معکوس — کدام سایت‌ها یک IP مشترک دارند",
-			"مقایسه‌ی دو نتیجه — تغییرها بین دو اجرا",
-			"چک دوباره‌ی نتایج باز — فقط هدف‌های قبلاً باز",
-			"اسکن ساب‌دامین — پیدا کردن SNI برای یک دامنه",
-			"اسکن کامل — همه‌ی اسکن‌های اصلی با هم",
-			"اسکن لیست IP — TCP، DNS، SNI یا QUIC روی یک فایل",
-			"تست DoT / DoH — DNS روی TLS و HTTPS",
-		})
-		if choice == 0 || m.eof {
-			return
-		}
-		switch choice {
-		case 1:
-			m.menuReverse()
-		case 2:
-			m.menuDiff()
-		case 3:
-			m.menuRecheck()
-		case 4:
-			m.menuSubdomains()
-		case 5:
-			m.menuFullSweep()
-		case 6:
-			m.menuListScan()
-		case 7:
-			m.menuDotDoh()
-		}
-		if m.eof {
-			return
-		}
-		// finish() already printed the short summary (تمام شد: N بررسی،
-		// M باز) — loop back to the submenu. (menuReverse and
-		// menuDiff print their own output instead of calling finish.)
-	}
-}
-
-// menuQuickCheck: sites + the first 100 resolvers.
-func (m *menuState) menuQuickCheck() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- بررسی سریع ---")
-	sitesFile := dataPath(m.dataDir, "sites.txt")
-	domains, err := loadDomains(sitesFile)
-	if err != nil {
-		fmt.Println(dataErrText(sitesFile, err))
-		return
-	}
-	fmt.Printf("دارم %d سایت را تست می‌کنم...\n", len(domains))
-	open, siteAll, total := runSiteScan(domains, cfg, checkSite)
-	fmt.Printf("سایت‌ها: %d بررسی، %d باز.\n", total, len(open))
-	all := append([]Result{}, open...)
-	allVerdicts := append([]Result{}, siteAll...)
-	resTotal := 0
-
-	resFile := dataPath(m.dataDir, "resolvers.txt")
-	ips, _, err := loadIPList(resFile)
-	if err != nil {
-		fmt.Println(dataErrText(resFile, err))
-	} else {
-		n := 100
-		if m.computer {
-			n = 20
-		}
-		if len(ips) < n {
-			n = len(ips)
-		}
-		domain := "google.com"
-		fmt.Printf("دارم %d ریزالور اول را با %s تست می‌کنم...\n", n, domain)
-		jobs := make([]job, 0, n)
-		for _, ip := range ips[:n] {
-			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
-		}
-		o2, a2, t2 := runJobs(jobs, cfg, dnsChecker(cfg.timeout))
-		fmt.Printf("ریزالورها: %d بررسی، %d باز.\n", t2, len(o2))
-		all = append(all, o2...)
-		allVerdicts = append(allVerdicts, a2...)
-		resTotal = t2
-	}
-	finish(all, allVerdicts, total+resTotal, cfg)
 }
 
 // menuResolverSweep: the whole resolvers file, deep hijack check, with
@@ -3443,8 +2192,7 @@ func (m *menuState) menuQuickCheck() {
 func (m *menuState) menuResolverSweep() {
 	fmt.Println()
 	fmt.Println("--- تست DNS (بررسی عمیق) ---")
-	fmt.Println("هر ریزالور A و AAAA و یک تست هایجک می‌گیرد و جوابش")
-	fmt.Println("با ریزالورهای مطمئن (8.8.8.8 و 1.1.1.1) مقایسه می‌شود.")
+	fmt.Println("هر ریزالور A و AAAA می‌گیرد و جوابش با ریزالورهای مطمئن مقایسه می‌شود.")
 	resFile := m.askString("فایل ریزالورها", dataPath(m.dataDir, "resolvers.txt"))
 	ips, bad, err := loadIPList(resFile)
 	if err != nil {
@@ -3455,28 +2203,19 @@ func (m *menuState) menuResolverSweep() {
 		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
 	}
 	fmt.Printf("فایل %d ریزالور دارد. اسکن کامل کمی طول می‌کشد.\n", len(ips))
-	if m.computer {
-		fmt.Println("روی کامپیوتر توصیه نمی‌شود — از سرور استفاده کن.")
-		if !m.confirm("واقعاً همین‌جا اسکن کامل را اجرا کنم؟") {
-			return
-		}
-	}
-	domain := m.askString("دامنه‌ی تست (example.com جواب ثابت دارد و برای تشخیص هایجک بهترین است)", "example.com")
-	qtypesStr := m.askString("نوع رکوردهای DNS (با کاما جدا کن)", "A,AAAA")
-	qtypes, err := parseQtypes(qtypesStr)
+	domain := m.askString("دامنه‌ی تست", "example.com")
+	dot := m.askBool("DoT هم تست شود؟", false)
+	doh := m.askBool("DoH هم تست شود؟", false)
+	qtypes, err := parseQtypes("A,AAAA")
 	if err != nil {
 		fmt.Printf("نوع رکورد خراب است: %v\n", err)
 		return
 	}
-	dot := m.askBool("DoT هم تست شود؟ (DNS روی TLS، پورت 853)", false)
-	doh := m.askBool("DoH هم تست شود؟ (DNS روی HTTPS، پورت 443)", false)
-	dns2 := m.askString("دامنه‌ی دوم برای تست (خالی = هیچ‌کدام)", "")
-	rate := m.askInt("حد سرعت، بررسی در ثانیه (۰ = نامحدود؛ ۲۰۰ مؤدبانه است)", 200, 0, 10000)
 	cfg := m.cfg
-	cfg.rate = rate
+	cfg.rate = 200
 	opts := resolverSweepOptions{
 		domain:   domain,
-		dns2:     dns2,
+		dns2:     "",
 		qtypes:   qtypes,
 		controls: []string{"8.8.8.8", "1.1.1.1"},
 		dot:      dot,
@@ -3486,204 +2225,14 @@ func (m *menuState) menuResolverSweep() {
 	finish(open, all, total, cfg)
 }
 
-// menuSiteCheck: test every domain in a sites file — resolve it, then
-// TCP+TLS on 443 plus a real HTTP GET (or a QUIC probe with -quic's
-// behaviour). Same code the -sites flag uses.
-func (m *menuState) menuSiteCheck() {
-	fmt.Println()
-	fmt.Println("--- بررسی سایت‌ها ---")
-	fmt.Println("هر دامنه اول resolve می‌شود، بعد TCP 443 و TLS با")
-	fmt.Println("همان دامنه به‌عنوان SNI تست می‌شود و یک HTTP GET واقعی")
-	fmt.Println("انجام می‌شود (فقط handshake ثابت نمی‌کند صفحه باز می‌شود).")
-	sitesFile := m.askString("فایل سایت‌ها", dataPath(m.dataDir, "sites.txt"))
-	domains, err := loadDomains(sitesFile)
-	if err != nil {
-		fmt.Println(dataErrText(sitesFile, err))
-		return
-	}
-	quic := m.askBool("به‌جای TCP و TLS از QUIC استفاده شود؟ (UDP/443)", false)
-	check := checkSite
-	mode := "site"
-	if quic {
-		check = checkSiteQUIC
-		mode = "site-quic"
-	}
-	fmt.Printf("حالت=%s فایل=%s دامنه‌ها=%d ورکر=%d تایم‌اوت=%s\n", mode, sitesFile, len(domains), m.cfg.workers, m.cfg.timeout)
-	open, all, total := runSiteScan(domains, m.cfg, check)
-	finish(open, all, total, m.cfg)
-}
-
-// menuDotDoh: DoT (853) and/or DoH (443) on a list of IPs, with a real
-// DNS query and the same control verdicts as the sweep.
-// Same code the -dot / -doh flags use.
-func (m *menuState) menuDotDoh() {
-	fmt.Println()
-	fmt.Println("--- تست DoT و DoH ---")
-	fmt.Println("پرس‌وجوی واقعی DNS روی TLS (پورت 853) و روی HTTPS")
-	fmt.Println("(پورت 443)، با رأی در برابر ریزالورهای مطمئن.")
-	listFile := m.askString("فایل لیست IP", dataPath(m.dataDir, "resolvers.txt"))
-	ips, bad, err := loadIPList(listFile)
-	if err != nil {
-		fmt.Println(dataErrText(listFile, err))
-		return
-	}
-	if bad > 0 {
-		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
-	}
-	domain := m.askString("دامنه‌ی تست", "example.com")
-	qtypesStr := m.askString("نوع رکوردهای DNS (با کاما جدا کن)", "A,AAAA")
-	qtypes, err := parseQtypes(qtypesStr)
-	if err != nil {
-		fmt.Printf("نوع رکورد خراب است: %v\n", err)
-		return
-	}
-	dot := m.askBool("DoT تست شود؟ (پورت 853)", true)
-	doh := m.askBool("DoH تست شود؟ (پورت 443)", true)
-	if !dot && !doh {
-		fmt.Println("چیزی برای تست نیست — DoT یا DoH (یا هر دو) را انتخاب کن.")
-		return
-	}
-	control := resolveControl(domain, []string{"8.8.8.8", "1.1.1.1"}, m.cfg.timeout)
-	var open, all []Result
-	total := 0
-	if dot {
-		fmt.Printf("حالت=DoT لیست=%s تعداد IP=%d دامنه=%s ورکر=%d تایم‌اوت=%s\n", listFile, len(ips), domain, m.cfg.workers, m.cfg.timeout)
-		o, a := runOneDotDoh(ips, domain, m.cfg, 853, func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, m.cfg.timeout) })
-		open = append(open, o...)
-		all = append(all, a...)
-		total += len(ips)
-	}
-	if doh {
-		fmt.Printf("حالت=DoH لیست=%s تعداد IP=%d دامنه=%s ورکر=%d تایم‌اوت=%s\n", listFile, len(ips), domain, m.cfg.workers, m.cfg.timeout)
-		o, a := runOneDotDoh(ips, domain, m.cfg, 443, func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, m.cfg.timeout) })
-		open = append(open, o...)
-		all = append(all, a...)
-		total += len(ips)
-	}
-	finish(open, all, total, m.cfg)
-}
-
-// menuPickMode asks which check to run on ips and builds the jobs.
-// It is shared by the custom-CIDR and IP-list scans, so both offer
-// the same four modes (TCP, DNS, SNI, QUIC). Returns false when the
-// user backed out (choice 0 / EOF).
-func (m *menuState) menuPickMode(ips []string) ([]job, checker, bool) {
-	mode := m.askChoice("حالت", []string{
-		"TCP — تست پورت‌ها",
-		"DNS — تست ریزالور با یک دامنه",
-		"SNI — تست SNI با TLS روی پورت 443",
-		"QUIC — پروب QUIC روی UDP/443",
-	})
-	if mode == 0 {
-		return nil, nil, false
-	}
-	var jobs []job
-	var check checker
-	switch mode {
-	case 1:
-		portsStr := m.askString("پورت‌ها", "443,53,80")
-		ports, err := parsePorts(portsStr)
-		if err != nil {
-			fmt.Printf("پورت خراب است: %v\n", err)
-			return nil, nil, false
-		}
-		for _, ip := range ips {
-			for _, p := range ports {
-				jobs = append(jobs, job{ip: ip, port: p})
-			}
-		}
-		check = tcpChecker(m.cfg.timeout)
-	case 2:
-		domain := m.askString("دامنه برای پرسیدن", "google.com")
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
-		}
-		check = dnsChecker(m.cfg.timeout)
-	case 3:
-		sni := m.askString("نام SNI", "www.google.com")
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
-		}
-		check = sniChecker(m.cfg.timeout)
-	case 4:
-		sni := m.askString("SNI برای QUIC ClientHello", "www.google.com")
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
-		}
-		check = func(j job) Result { return checkQUIC(j.ip, j.sni, m.cfg.timeout) }
-	}
-	return jobs, check, true
-}
-
-// menuListScan: TCP / DNS / SNI / QUIC on every IP in a list file.
-func (m *menuState) menuListScan() {
-	fmt.Println()
-	fmt.Println("--- اسکن لیست IP ---")
-	path := m.askString("فایل لیست IP (هر خط یک IP)", dataPath(m.dataDir, "resolvers.txt"))
-	ips, bad, err := loadIPList(path)
-	if err != nil {
-		fmt.Println(dataErrText(path, err))
-		return
-	}
-	if bad > 0 {
-		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
-	}
-	fmt.Printf("لیست=%s تعداد IP=%d\n", path, len(ips))
-	jobs, check, ok := m.menuPickMode(ips)
-	if !ok {
-		return
-	}
-	guardSize(len(jobs), m.cfg)
-	open, all, total := runJobs(jobs, m.cfg, check)
-	finish(open, all, total, m.cfg)
-}
-
-// menuDiff: compare two results files and print what changed.
-func (m *menuState) menuDiff() {
-	fmt.Println()
-	fmt.Println("--- مقایسه‌ی دو فایل نتیجه ---")
-	fmt.Println("باز شدن‌های جدید، بسته شدن‌های جدید و تغییر رأی‌ها")
-	fmt.Println("را نشان می‌دهد (مثلاً تمیز به هایجک‌شده) بین دو اجرا.")
-	oldPath := m.askString("فایل نتیجه‌ی قدیمی", "results.json")
-	newPath := m.askString("فایل نتیجه‌ی جدید", "results-new.json")
-	if err := runDiff(oldPath, newPath); err != nil {
-		fmt.Printf("مقایسه نشد: %v\n", err)
-		return
-	}
-	fmt.Println("مقایسه بالا ذخیره شد (اسکنی انجام نشد).")
-}
-
-// menuSettings: change the output prefix, tag, CSV, rate, workers and
-// timeout used by the next scans in this menu session.
-func (m *menuState) menuSettings() {
-	fmt.Println()
-	fmt.Println("--- تنظیمات ---")
-	fmt.Printf("فعلی: خروجی=%q برچسب=%q ‏CSV=%v سرعت=%d در ثانیه ورکر=%d تایم‌اوت=%s\n",
-		m.cfg.out, m.cfg.tag, m.cfg.csvOut, m.cfg.rate, m.cfg.workers, m.cfg.timeout)
-	fmt.Println("(روی هر خط اینتر بزن تا همان مقدار بماند.)")
-	m.cfg.out = m.askString("پیشوند فایل خروجی", m.cfg.out)
-	m.cfg.tag = m.askString("برچسب روی نتیجه‌ها (خالی = بدون برچسب)", m.cfg.tag)
-	m.cfg.csvOut = m.askBool("فایل CSV هم ذخیره شود؟", m.cfg.csvOut)
-	m.cfg.rate = m.askInt("حد سرعت، بررسی در ثانیه (۰ = نامحدود)", m.cfg.rate, 0, 100000)
-	m.cfg.workers = m.askInt("ورکر (بررسی‌های موازی)", m.cfg.workers, 1, 1000)
-	to := m.askString("تایم‌اوت هر بررسی (مثلاً 2s یا 500ms)", m.cfg.timeout.String())
-	if d, err := time.ParseDuration(to); err == nil && d > 0 {
-		m.cfg.timeout = d
-	} else {
-		fmt.Printf("تایم‌اوت %q خراب است — همان %s می‌ماند\n", to, m.cfg.timeout)
-	}
-	fmt.Printf("ذخیره شد: خروجی=%q برچسب=%q ‏CSV=%v سرعت=%d در ثانیه ورکر=%d تایم‌اوت=%s\n",
-		m.cfg.out, m.cfg.tag, m.cfg.csvOut, m.cfg.rate, m.cfg.workers, m.cfg.timeout)
-}
-
 // menuSNIScan: pick an SNI (or several) and target IPs.
 func (m *menuState) menuSNIScan() {
 	cfg := m.cfg
 	fmt.Println()
 	fmt.Println("--- اسکن SNI ---")
 	how := m.askChoice("یک SNI یا یک لیست کامل؟", []string{
-		"یک SNI — از data/sni-candidates.txt انتخاب کن یا خودم بنویسم",
-		"فایل لیست SNI — همه‌ی نام‌های data/sni-candidates.txt تست شوند",
+		"یک SNI",
+		"فایل لیست SNI",
 	})
 	if how == 0 {
 		return
@@ -3716,16 +2265,17 @@ func (m *menuState) menuSNIScan() {
 			snis = []string{m.askString("نام SNI", "www.google.com")}
 		}
 	}
+	// The view (Iran/abroad) is asked once, only when a scan needs it.
+	if !m.askView() {
+		return
+	}
 	var defTargets string
-	if m.computer || m.inIran {
+	if m.inIran {
 		// Outbound view: handshake to well-known foreign IPs with this SNI.
 		defTargets = "1.1.1.1/32,8.8.8.8/32,9.9.9.9/32"
-		fmt.Println("تست از داخل: TLS handshake به IPهای معروف با این SNI.")
 	} else {
-		// Inbound view: test Iran IPs with this SNI.
+		// Inbound view: test Iran IPs with this SNI (default: first range).
 		defTargets = "2.57.3.0/24"
-		fmt.Println("تست از بیرون: TLS handshake به IPهای ایران با این SNI.")
-		fmt.Println("(پیش‌فرض اولین رنج در data/iran-ranges.txt است — اگر می‌خواهی به رنجی که اجازه‌ی تستش را داری عوضش کن)")
 	}
 	raw := m.askString("CIDR هدف (با کاما جدا کن)", defTargets)
 	var ips []string
@@ -3760,7 +2310,7 @@ func (m *menuState) menuSNIScan() {
 // in one item: first ask which range, then run that scan.
 func (m *menuState) menuTCPScan() {
 	fmt.Println()
-	fmt.Println("--- اسکن TCP ---")
+	fmt.Println("--- تست IP ---")
 	which := m.askChoice("کدام رنج؟", []string{
 		"رنج‌های ایران — نمونه‌ای، نه همه‌ی کشور",
 		"CIDR دلخواه — یک رنج که خودم می‌دهم",
@@ -3779,19 +2329,13 @@ func (m *menuState) menuTCPScan() {
 func (m *menuState) menuRangesScan() {
 	cfg := m.cfg
 	fmt.Println()
-	fmt.Println("--- اسکن TCP رنج‌های ایران (نمونه‌ای) ---")
+	fmt.Println("--- تست IP — رنج‌های ایران (نمونه‌ای) ---")
 	rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
 	fmt.Println("کل فایل حدود ۱۰٫۸ میلیون IP دارد. ما هیچ‌وقت همه را اسکن نمی‌کنیم.")
 	fmt.Println("نمونه از هر دو سر هر رنج برداشته می‌شود.")
-	maxDef := 1000
-	maxAllowed := 100000
-	if m.computer {
-		maxDef = 200
-		maxAllowed = 500
-	}
-	maxIPs := m.askInt("چند IP نمونه بردارم؟", maxDef, 1, maxAllowed)
+	maxIPs := m.askInt("چند IP نمونه بردارم؟", 1000, 1, 100000)
 	shuffle := m.askBool("نمونه قاطی شود؟", false)
-	portsStr := m.askString("پورت‌ها", "443,53,80")
+	portsStr := m.askString("پورت‌ها", "443")
 	ports, err := parsePorts(portsStr)
 	if err != nil {
 		fmt.Printf("پورت خراب است: %v\n", err)
@@ -3813,71 +2357,10 @@ func (m *menuState) menuRangesScan() {
 	finish(open, all, total, cfg)
 }
 
-// menuFullSweep runs quick check + resolver sweep + SNI + ranges sample.
-func (m *menuState) menuFullSweep() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- اسکن کامل ---")
-	fmt.Println("این‌ها اجرا می‌شود: بررسی سریع، اسکن کامل ریزالورها، اسکن SNI،")
-	fmt.Println("و نمونه‌ی ۱۰۰۰ تایی از رنج‌های ایران. کمی طول می‌کشد.")
-	if !m.confirm("اسکن کامل را شروع کنم؟") {
-		return
-	}
-	var all, allVerdicts []Result
-	total := 0
-
-	// 1. Sites.
-	if domains, err := loadDomains(dataPath(m.dataDir, "sites.txt")); err == nil {
-		o, a, t := runSiteScan(domains, cfg, checkSite)
-		all = append(all, o...)
-		allVerdicts = append(allVerdicts, a...)
-		total += t
-	}
-	// 2. Resolvers (rate-limited).
-	if ips, _, err := loadIPList(dataPath(m.dataDir, "resolvers.txt")); err == nil {
-		cfg2 := cfg
-		cfg2.rate = 200
-		jobs := make([]job, 0, len(ips))
-		for _, ip := range ips {
-			jobs = append(jobs, job{ip: ip, port: 53, domain: "google.com"})
-		}
-		o, a, t := runJobs(jobs, cfg2, dnsChecker(cfg2.timeout))
-		all = append(all, o...)
-		allVerdicts = append(allVerdicts, a...)
-		total += t
-	}
-	// 3. SNI on a few well-known IPs.
-	sniTargets := []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"}
-	var jobs []job
-	for _, ip := range sniTargets {
-		for _, sni := range []string{"www.google.com", "www.microsoft.com", "gaijinent.com"} {
-			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
-		}
-	}
-	o, a, t := runJobs(jobs, cfg, sniChecker(cfg.timeout))
-	all = append(all, o...)
-	allVerdicts = append(allVerdicts, a...)
-	total += t
-	// 4. Ranges sample.
-	if ips, err := sampleRanges(dataPath(m.dataDir, "iran-ranges.txt"), 1000, false); err == nil {
-		var jobs2 []job
-		for _, ip := range ips {
-			for _, p := range []int{443, 53, 80} {
-				jobs2 = append(jobs2, job{ip: ip, port: p})
-			}
-		}
-		o, a, t := runJobs(jobs2, cfg, tcpChecker(cfg.timeout))
-		all = append(all, o...)
-		allVerdicts = append(allVerdicts, a...)
-		total += t
-	}
-	finish(all, allVerdicts, total, cfg)
-}
-
-// menuCustomCIDR: one CIDR, any mode (TCP, DNS, SNI or QUIC).
+// menuCustomCIDR: TCP scan of one CIDR.
 func (m *menuState) menuCustomCIDR() {
 	fmt.Println()
-	fmt.Println("--- اسکن CIDR دلخواه ---")
+	fmt.Println("--- تست IP — CIDR دلخواه ---")
 	cidr := m.askString("CIDR (مثلاً 1.2.3.0/24 یا 8.8.8.8/32)", "8.8.8.8/32")
 	ips, err := expandCIDR(cidr)
 	if err != nil {
@@ -3888,125 +2371,19 @@ func (m *menuState) menuCustomCIDR() {
 		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
 		return
 	}
-	jobs, check, ok := m.menuPickMode(ips)
-	if !ok {
-		return
-	}
-	guardSize(len(jobs), m.cfg)
-	open, all, total := runJobs(jobs, m.cfg, check)
-	finish(open, all, total, m.cfg)
-}
-
-// menuSubdomains: find SNI bug-host candidates for one base domain.
-func (m *menuState) menuSubdomains() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- اسکن ساب‌دامین (bug-host) ---")
-	fmt.Println("پیشوندهای رایج (www، api، cdn و ...) را روی یک دامنه‌ی پایه")
-	fmt.Println("امتحان می‌کند، هر کدام را resolve می‌کند و به‌عنوان SNI با TLS تست می‌کند.")
-	base := m.askString("دامنه‌ی پایه (مثلاً google.com)", "google.com")
-	prefixFile := dataPath(m.dataDir, "subdomains.txt")
-	prefixes, err := loadPrefixes(prefixFile)
+	portsStr := m.askString("پورت‌ها", "443")
+	ports, err := parsePorts(portsStr)
 	if err != nil {
-		fmt.Println(dataErrText(prefixFile, err))
-		return
-	}
-	fmt.Printf("دارم %d پیشوند را روی %s تست می‌کنم...\n", len(prefixes), base)
-	open, all, total := runSubdomainScan(base, prefixes, cfg)
-	fmt.Printf("بررسی‌شده: %d، باز: %d.\n", total, len(open))
-	finish(open, all, total, cfg)
-}
-
-// menuReverse: group the sites file by resolved IP.
-func (m *menuState) menuReverse() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- IP معکوس ---")
-	fmt.Println("هر دامنه‌ی sites.txt را resolve می‌کند و نشان می‌دهد")
-	fmt.Println("کدام دامنه‌ها یک IP مشترک دارند — IPای که دامنه‌های")
-	fmt.Println("زیادی دارد، کاندید SNI fronting است.")
-	domains, err := loadDomains(dataPath(m.dataDir, "sites.txt"))
-	if err != nil {
-		fmt.Println(dataErrText(dataPath(m.dataDir, "sites.txt"), err))
-		return
-	}
-	runReverse(domains, cfg)
-}
-
-// menuQUIC: UDP/443 QUIC probe on target IPs.
-func (m *menuState) menuQUIC() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- تست QUIC (UDP/443) ---")
-	fmt.Println("به هر هدف یک QUIC Initial می‌فرستد. هر جواب UDP یعنی")
-	fmt.Println("آنجا یک QUIC stack گوش می‌دهد.")
-	raw := m.askString("CIDR هدف (با کاما جدا کن)", "8.8.8.8/32")
-	sni := m.askString("SNI برای QUIC ClientHello", "www.google.com")
-	var ips []string
-	for _, c := range strings.Split(raw, ",") {
-		c = strings.TrimSpace(c)
-		if c == "" {
-			continue
-		}
-		expanded, err := expandCIDR(c)
-		if err != nil {
-			fmt.Printf("CIDR خراب است %q: %v\n", c, err)
-			return
-		}
-		ips = append(ips, expanded...)
-	}
-	if len(ips) > 65536 {
-		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
+		fmt.Printf("پورت خراب است: %v\n", err)
 		return
 	}
 	var jobs []job
 	for _, ip := range ips {
-		jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
-	}
-	fmt.Printf("هدف‌های QUIC=%d ‏SNI=%s\n", len(ips), sni)
-	open, all, total := runJobs(jobs, cfg, func(j job) Result { return checkQUIC(j.ip, j.sni, cfg.timeout) })
-	finish(open, all, total, cfg)
-}
-
-// menuRecheck: test only the hosts that were open last time.
-func (m *menuState) menuRecheck() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- بررسی دوباره‌ی نتایج باز قبلی ---")
-	path := m.askString("فایل نتیجه‌ی قبلی", "results.json")
-	jobs, err := loadRecheck(path)
-	if err != nil {
-		fmt.Printf("فایل %s خوانده نشد: %v\n", path, err)
-		return
-	}
-	fmt.Printf("%d هدفِ قبلاً باز پیدا شد.\n", len(jobs))
-	mode := m.askChoice("با کدام حالت دوباره بررسی شود؟", []string{
-		"TCP — همان پورت‌های قبلی",
-		"DNS — پرسیدن یک دامنه",
-		"SNI — TLS handshake با یک SNI",
-	})
-	if mode == 0 {
-		return
-	}
-	var check checker
-	switch mode {
-	case 1:
-		check = tcpChecker(cfg.timeout)
-	case 2:
-		domain := m.askString("دامنه برای پرسیدن", "google.com")
-		for i := range jobs {
-			jobs[i].port = 53
-			jobs[i].domain = domain
+		for _, p := range ports {
+			jobs = append(jobs, job{ip: ip, port: p})
 		}
-		check = dnsChecker(cfg.timeout)
-	case 3:
-		sni := m.askString("نام SNI", "www.google.com")
-		for i := range jobs {
-			jobs[i].port = 443
-			jobs[i].sni = sni
-		}
-		check = sniChecker(cfg.timeout)
 	}
-	open, all, total := runJobs(jobs, cfg, check)
-	finish(open, all, total, cfg)
+	guardSize(len(jobs), m.cfg)
+	open, all, total := runJobs(jobs, m.cfg, tcpChecker(m.cfg.timeout))
+	finish(open, all, total, m.cfg)
 }

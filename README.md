@@ -1,12 +1,12 @@
 # outage-scanner
 
 A fast network scanner in Go (stdlib only — no external dependencies).
-Made for testing which IPs / DNS resolvers / SNIs / sites still work during
+Made for testing which IPs / DNS resolvers / SNIs still work during
 an internet outage — from inside Iran and from outside it.
 
 یک اسکنر سریع با Go — فقط با کتابخانه استاندارد، بدون وابستگی خارجی.
 برای اینکه بفهمیم موقع قطعی اینترنت، کدام IPها / ریزالورهای DNS / نام‌های SNI
-و سایت‌ها هنوز کار می‌کنند — هم از داخل ایران، هم از خارج.
+هنوز کار می‌کنند — هم از داخل ایران، هم از خارج.
 
 > ⚠️ **Warning / هشدار**
 > Only scan IP ranges you own or are allowed to test.
@@ -23,20 +23,17 @@ an internet outage — from inside Iran and from outside it.
 
 ## What v2 adds / نسخه ۲ چه چیز جدیدی دارد
 
-- **Interactive menu** — run `./scanner` with no flags and answer the
-  questions: server or computer? Iran or abroad? Then pick a scan.
-  **منوی تعاملی** — بدون هیچ پرچمی اجرا کن و به سوال‌ها جواب بده.
+- **Interactive menu** — run `./scanner` with no flags and pick one of
+  3 scans: تست IP، تست DNS، اسکن SNI. No setup questions up front.
+  **منوی تعاملی** — بدون هیچ پرچمی اجرا کن و یکی از ۳ اسکن را انتخاب کن.
 - **Real Iran IP ranges** — `data/iran-ranges.txt`: 1,976 CIDRs,
   10,841,088 IPs, from RIPE (see below).
 - **12,028 DNS resolvers** — `data/resolvers.txt`: your list + well-known
   public resolvers + public-dns.info extras.
-- **Sites list** — `data/sites.txt`: 70 domains (Iranian + global) to
-  resolve and test on 443.
 - **SNI candidates** — `data/sni-candidates.txt`: 22 SNI names to test.
-- **New modes**: resolver sweep, site check, SNI list, ranges sampling,
-  re-check of previous results.
+- **New modes**: resolver sweep, SNI list, ranges sampling.
 - **Rate limiting** (`-rate`) so a sweep does not hammer a network,
-  **CSV output** (`-csv`), **custom output prefix** (`-out`),
+  **custom output prefix** (`-out`),
   **shuffle** for sampled ranges, and a hard size guard
   (over 500,000 checks needs `-yes`).
 - **Unit tests** (`parse_test.go`) for the DNS parser and the list loaders.
@@ -60,49 +57,24 @@ No flags to remember — just type the binary name and press Enter:
 ```
 
 The menu opens when the program is run with **no arguments at all**
-in a terminal (an SSH session), or with the `-menu` flag. It asks
-two setup questions, then shows the scan list:
-
-1. **Where is this running?** — server or your own computer.
-   On a computer only small/quick scans are offered; big sweeps need a server.
-2. **Server in Iran or abroad?** — this changes the plan:
-   - **Iran server → outbound view**: which foreign sites, resolvers and
-     SNIs are reachable FROM Iran.
-   - **Abroad server → inbound view**: which Iran IPs answer the outside,
-     which Iran resolvers answer from outside, which SNIs Iran IPs accept.
-
-Then pick a scan — only the essentials, with sensible defaults
-(press Enter to accept the default). The advanced tools live one
-level deeper, under item 8 ("ابزارهای بیشتر"), so the main list
-stays short:
+in a terminal (an SSH session), or with the `-menu` flag. No setup
+questions up front — the menu opens directly, with exactly 3 items:
 
 | # | Menu item | What it does (same code as the flags) |
 |---|---|---|
-| 1 | بررسی سریع | سایت‌ها + چند ریزالور اول |
-| 2 | تست DNS | بررسی عمیق ریزالورها + DoT و DoH و دامنه‌ی دوم (اختیاری) |
-| 3 | بررسی سایت‌ها | فایل سایت‌ها، TCP و TLS و HTTP GET — یا QUIC |
-| 4 | اسکن SNI | یک SNI یا کل لیست SNI، روی IPهای هدف |
-| 5 | اسکن TCP | رنج‌های ایران (نمونه‌ای) یا CIDR دلخواه |
-| 6 | تست QUIC | پروب QUIC روی UDP/443 برای IPهای هدف |
-| 7 | تنظیمات | فایل خروجی، برچسب، CSV، سرعت، ورکر، تایم‌اوت |
-| 8 | ابزارهای بیشتر | منوی ابزارهای پیشرفته (جدول بعدی) |
+| 1 | تست IP (TCP) | رنج‌های ایران (نمونه‌ای) یا CIDR دلخواه، پورت‌ها (پیش‌فرض 443) |
+| 2 | تست DNS | بررسی عمیق ریزالورها؛ DoT و DoH اختیاری، داخل همین اسکن |
+| 3 | اسکن SNI | یک SNI یا کل لیست SNI، روی IPهای هدف |
 | 0 | خروج | — |
 
-ابزارهای بیشتر (منوی دوم):
+Each item asks only what it really needs, with a sensible default
+(press Enter to accept it). The Iran/abroad view is asked once,
+only inside the SNI scan when it needs it — never twice, never
+up front. There is no settings item and no submenu: the 3 scans
+are the whole tool.
 
-| # | Submenu item | What it does |
-|---|---|---|
-| 1 | IP معکوس | کدام سایت‌ها یک IP مشترک دارند (کاندید SNI fronting) |
-| 2 | مقایسه‌ی دو نتیجه | تغییرها بین دو اجرا (باز/بسته شدن، تغییر رأی) |
-| 3 | چک دوباره‌ی نتایج باز | فقط هدف‌های قبلاً باز، دوباره تست شوند |
-| 4 | اسکن ساب‌دامین | پیدا کردن SNI برای یک دامنه (bug-host) |
-| 5 | اسکن کامل | بررسی سریع + DNS + SNI + نمونه‌ی رنج‌ها، با هم |
-| 6 | اسکن لیست IP | TCP، DNS، SNI یا QUIC روی یک فایل لیست |
-| 7 | تست DoT / DoH | DNS روی TLS (853) و روی HTTPS (443)، جدا از اسکن DNS |
-| 0 | بازگشت | برگشت به منوی اصلی |
-
-The menu is all Persian now (technical words stay in English: DNS,
-SNI, QUIC, TCP, CIDR, CSV, IP). Numbers can be typed in Persian too
+The menu is all Persian (technical words stay in English: DNS,
+SNI, TCP, CIDR, IP). Numbers can be typed in Persian too
 (۳ works like 3).
 
 The menu finds the data files by itself: an explicit `-data` wins,
@@ -111,10 +83,8 @@ else `./data` next to where you run it, else the installed folder
 says where it looked and how to fix it.
 
 After a scan finishes it prints the short summary (تمام شد: N بررسی،
-M باز) and the saved files, then returns to the menu it came from
-(main menu, or the "ابزارهای بیشتر" submenu). `0` in the submenu
-goes back to the main menu; `0` in the main menu exits. Ctrl+C
-exits, and closing the terminal (EOF) exits too.
+M باز) and the saved files, then returns to the main menu. `0`
+exits. Ctrl+C exits, and closing the terminal (EOF) exits too.
 With any flag given, the menu never appears — the flags run exactly
 as before. (Piped stdin with no flags prints usage instead of the menu.)
 
@@ -125,7 +95,6 @@ as before. (Piped stdin with no flags prints usage instead of the menu.)
 | `data/iran-ranges.txt` | 1,976 CIDRs, 10,841,088 IPs | RIPE NCC delegated stats 2026-11-28, cross-checked with ipdeny ir.zone |
 | `data/resolvers.txt` | 12,028 resolvers | 37 well-known + 5,737 from Arian's list + 6,254 from public-dns.info (2026-11-30) |
 | `data/resolvers-private.txt` | 130 private 10.x resolvers | Arian's list — only usable INSIDE Iran's network |
-| `data/sites.txt` | 70 domains | Curated: Iranian services, banks, gov, telecom, CDNs + global SNIs |
 | `data/sni-candidates.txt` | 22 SNI names | Curated: global, gaming/CDN, Iranian |
 
 ### Iran ranges — how they were built
@@ -197,22 +166,13 @@ An IP that completes the handshake accepts that SNI.
 ./scanner -resolvers data/resolvers.txt -dns google.com -workers 200 -rate 200
 ```
 
-### 5. Site check — سایت‌ها باز می‌شوند؟
-
-```bash
-./scanner -sites data/sites.txt -workers 20 -timeout 3s
-```
-
-Resolves each domain (system DNS + 8.8.8.8), TCP-connects to its IPs
-on 443, then does a TLS handshake with the domain as SNI.
-
-### 6. SNI list — چند SNI را روی یک رنج تست کن
+### 5. SNI list — چند SNI را روی یک رنج تست کن
 
 ```bash
 ./scanner -cidr 1.1.1.0/24 -sni-list data/sni-candidates.txt -workers 100
 ```
 
-### 7. Iran ranges — نمونه‌برداری از رنج‌های ایران (نه همه!)
+### 6. Iran ranges — نمونه‌برداری از رنج‌های ایران (نه همه!)
 
 ```bash
 # sample 1000 IPs from the start of the file, shuffled
@@ -222,27 +182,11 @@ on 443, then does a TLS handshake with the domain as SNI.
 The file holds ~10.8M IPs. `-max-ips` caps the sample; without it the
 default is 1000. There is no flag that scans the whole country.
 
-### 8. Re-check — فقط نتیجه‌های قبلی را دوباره تست کن
-
-```bash
-./scanner -recheck results.json -ports 443 -workers 50
-./scanner -recheck results.json -dns google.com   # re-check as DNS
-./scanner -recheck results.json -sni www.google.com
-```
-
-### 9. IP list file — لیست IP دلخواه
-
-```bash
-./scanner -list my-ips.txt -ports 443 -workers 100
-```
-
 ## Example runs for the two views / مثال برای دو دید
 
 **Server in Iran (outbound — what can Iran reach?):**
 
 ```bash
-# quick: sites + first resolvers
-./scanner -sites data/sites.txt -workers 20
 ./scanner -resolvers data/resolvers.txt -dns google.com -workers 200 -rate 200
 # SNI test: handshake to well-known foreign IPs with a gaming SNI
 ./scanner -cidr 1.1.1.1/32 -sni gaijinent.com
@@ -269,20 +213,16 @@ default is 1000. There is no flag that scans the whole country.
 | `-timeout` | `2s` | Timeout per check / مهلت هر تست |
 | `-dns` | _(empty)_ | DNS mode: domain to query / حالت DNS: دامنه برای پرسیدن |
 | `-sni` | _(empty)_ | SNI mode: SNI name for TLS / حالت SNI: نام SNI |
-| `-list` | _(empty)_ | IP list file (one per line) / فایل لیست IP |
 | `-ranges` | _(empty)_ | CIDR list file to sample from / فایل لیست CIDR |
 | `-max-ips` | `1000` | Max IPs taken from `-ranges` / سقف نمونه از رنج‌ها |
 | `-resolvers` | _(empty)_ | Resolver sweep file / فایل ریزالورها |
-| `-sites` | _(empty)_ | Site mode file (one domain per line) / فایل سایت‌ها |
 | `-sni-list` | _(empty)_ | SNI list file (one SNI per line) / فایل SNIها |
-| `-recheck` | _(empty)_ | Re-check a previous results.json/.txt / تست دوباره نتیجه قبلی |
 | `-rate` | `0` | Max checks/second (0 = unlimited) / سقف سرعت |
-| `-out` | `results` | Output prefix: `<prefix>.txt/.json/.csv` |
-| `-csv` | `false` | Also write `<prefix>.csv` |
+| `-out` | `results` | Output prefix: `<prefix>.json` (open) and `<prefix>-verdicts.json` (all verdicts) |
 | `-yes` | `false` | Skip the >500k-check confirmation |
 | `-data` | `data` | Data directory / پوشه فایل‌های داده |
 | `-shuffle` | `false` | Shuffle sampled IPs from `-ranges` |
-| `-menu` | `false` | Interactive menu — every scan, no other flags needed (same as running with no flags) / منوی تعاملی |
+| `-menu` | `false` | Interactive menu — the 3 scans, no other flags needed (same as running with no flags) / منوی تعاملی |
 
 No scan flags at all (in a terminal) → the interactive menu starts.
 With `-menu` → the menu starts even with other flags given.
@@ -292,15 +232,16 @@ With `-menu` → the menu starts even with other flags given.
 
 - Live: open hosts are printed as they are found.
   بازها همان لحظه که پیدا شوند چاپ می‌شوند.
-- `results.txt` — open results, one per line.
-- `results.json` — open results as JSON.
-- `results.csv` — with `-csv`: ip,port,open,latency_ms,mode,detail.
+- `results.json` — open results only, as JSON.
+- `results-verdicts.json` — EVERY verdict (open, hijacked, filtered,
+  refused, timeout...), as JSON. Nothing else is written — no `.txt`,
+  no CSV. Use `-out` to change the prefix, `-tag` to stamp a label
+  on every result.
 
-Example `results.txt`:
+Example `results.json` (one entry):
 
-```
-8.8.8.8:443 open 15ms [tcp]
-8.8.8.8:53 open 20ms [tcp]
+```json
+{"ip":"8.8.8.8","port":443,"open":true,"latency_ms":15,"mode":"tcp"}
 ```
 
 ## Files / فایل‌ها
@@ -308,10 +249,10 @@ Example `results.txt`:
 - `main.go` — all the scanner code (one file, easy to read)
 - `parse_test.go` — unit tests (DNS parser, CIDR sampling, loaders)
 - `go.mod` — Go module (no dependencies)
-- `data/` — Iran ranges, resolvers, private resolvers, sites, SNI candidates, subdomain prefixes
+- `data/` — Iran ranges, resolvers, private resolvers, SNI candidates
 - `README.md` — this file
 
-`results.txt` / `results.json` / `results.csv` are local run outputs —
+`results.json` / `results-verdicts.json` are local run outputs —
 they are not part of the repository.
 
 ---
@@ -321,6 +262,11 @@ they are not part of the repository.
 v3 takes the best ideas from other open-source scanners — as a model,
 improved for our job — and adds them without slowing the tool down.
 All v2 flags and the menu still work; v3 only adds.
+
+> Note: v5 removed several v3 features (subdomain scan, reverse IP,
+> QUIC probe, standalone DoT/DoH, re-check, IP list scan, diff, site
+> mode, full sweep). The v3 notes below are history — see Version 5
+> at the end.
 
 ### Ideas borrowed, and what we improved / ایده‌هایی که گرفتیم و بهتر کردیم
 
@@ -418,6 +364,12 @@ v4 fixes the bugs a real-network test on a foreign server found in v3,
 and adds the analytical features the review asked for. All v3 flags and
 the menu still work; v4 only fixes and adds. `go vet` clean, 28 tests pass.
 
+> Note: v5 removed the QUIC probe, site mode and diff mode described
+> below, and cut the menu to 3 items. The v4 notes are history — see
+> Version 5 at the end. The v4 scan-engine fixes that still apply
+> (CIDR masking, IPv6 error, range guard, all verdicts saved,
+> stratified sampling, retry, EDNS fallback, DoH parsing) are kept.
+
 ### Correctness fixes / رفع باگ‌ها
 
 - **QUIC probe now really works.** v3 sent an *unencrypted* Initial,
@@ -508,7 +460,56 @@ mode" above.
 
 ### Live re-test still needed / هنوز باید روی سرور واقعی تست شود
 
-The sandbox blocks direct TCP/UDP, so the live behaviour of the QUIC
-and DoH fixes against real servers (Google/Cloudflare/Quad9) still needs
-one run on the foreign server: a 3-resolver sweep with `-dot -doh` and a
-`-sites` run with `-quic`.
+The sandbox blocks direct TCP/UDP, so the live behaviour of the DoH
+fix against real servers (Google/Cloudflare/Quad9) still needs one
+run on the foreign server: a 3-resolver sweep with `-dot -doh`.
+
+---
+
+## Version 5 — only 3 features / نسخه ۵ — فقط ۳ قابلیت
+
+v5 is a cut, not an addition. The tool does exactly 3 things now:
+
+1. **تست IP** — TCP connect scan: a CIDR, or a sample from
+   `data/iran-ranges.txt`. Which IPs are open (ports, 443 default).
+2. **تست DNS** — resolver sweep (`data/resolvers.txt`) with deep
+   verdicts vs trusted control resolvers: clean / hijacked / filtered /
+   refused / timeout. A + AAAA, DNSSEC flag, EDNS fallback, wildcard
+   probe. DoT (853) and DoH (443) only as opt-in parts of the sweep.
+3. **اسکن SNI** — TLS handshake with an SNI on target IPs, SAN-aware
+   verdicts (match / wildcard / mismatch); SNI list mode tests many
+   SNIs against target IPs. For SNI-spoofing.
+
+### Removed completely / کاملاً حذف شد
+
+Code, flags and menu — not just hidden from the menu:
+
+- Site mode (`-sites`, `data/sites.txt` no longer read)
+- Subdomain bug-host scan (`-subdomains`, `-subdomains-file`)
+- Reverse IP (`-reverse`)
+- Diff mode (`-diff`)
+- Re-check (`-recheck`)
+- Full sweep, quick check, IP list scan (`-list`)
+- QUIC probe (`-quic`, the whole hand-built QUIC engine)
+- Standalone DoT/DoH (the `-dot` / `-doh` flags only work inside a
+  resolver sweep now)
+- CSV output (`-csv`), `.txt` output, the Settings menu item and the
+  "ابزارهای بیشتر" submenu
+
+More features may be added later, one at a time, if they are needed.
+
+### What stays / چه چیزی ماند
+
+- The v4 scan-engine fixes that apply to the 3 features: CIDR masked
+  to the network address, IPv6 CIDR is a clear error, the range-size
+  guard runs before building the IP list, ALL verdicts are saved,
+  stratified sampling, retry on timeout, EDNS fallback, DoH
+  status-line parsing, `-tag` and `-dns2`.
+- The menu: bare run (or `-menu`) opens it; exactly 3 items + 0 خروج.
+  No settings, no submenu, no setup questions up front. The
+  Iran/abroad view is asked once, only inside the SNI scan.
+- Data-dir auto-detection: explicit `-data` wins, else `./data`, else
+  the installed location, else a clear Persian error.
+- Output: exactly two JSON files per scan — `<out>.json` (open) and
+  `<out>-verdicts.json` (every verdict). Nothing else.
+- Stdlib only, one Go file, no dependencies. `go vet` clean, 29 tests pass.

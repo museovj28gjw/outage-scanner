@@ -2,12 +2,8 @@ package main
 
 import (
 	"bufio"
-	"bytes"
-	"crypto/aes"
-	"crypto/cipher"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -158,24 +154,6 @@ func TestSampleRanges(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("ips = %v, missing %v", ips, want)
-	}
-}
-
-func TestLoadRecheckJSON(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "results.json")
-	data := `[{"ip":"8.8.8.8","port":443,"open":true,"latency_ms":5,"mode":"tcp","detail":""},` +
-		`{"ip":"8.8.8.8","port":443,"open":true,"latency_ms":5,"mode":"tcp","detail":""},` +
-		`{"ip":"1.1.1.1","port":53,"open":true,"latency_ms":5,"mode":"dns","detail":""}]`
-	if err := os.WriteFile(p, []byte(data), 0644); err != nil {
-		t.Fatal(err)
-	}
-	jobs, err := loadRecheck(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(jobs) != 2 { // duplicate 8.8.8.8:443 must collapse to one
-		t.Fatalf("jobs = %d, want 2 (deduplicated)", len(jobs))
 	}
 }
 
@@ -339,155 +317,6 @@ func TestSANMatch(t *testing.T) {
 	}
 }
 
-func TestQUICInitial(t *testing.T) {
-	pkt, dcid := buildQUICInitial("www.google.com")
-	if pkt == nil {
-		t.Fatal("buildQUICInitial returned nil")
-	}
-	if len(pkt) != 1200 {
-		t.Fatalf("QUIC Initial is %d bytes, want 1200", len(pkt))
-	}
-	// Top 4 bits of the first byte are 0xC0 (long header, Initial);
-	// the low 4 bits are masked by header protection.
-	if pkt[0]&0xF0 != 0xC0 {
-		t.Fatalf("first byte = %02x, want top nibble 0xC", pkt[0])
-	}
-	if binary.BigEndian.Uint32(pkt[1:5]) != 1 {
-		t.Fatalf("version = %d, want 1", binary.BigEndian.Uint32(pkt[1:5]))
-	}
-	// DCID length byte at offset 5 must be 8.
-	if pkt[5] != 8 {
-		t.Fatalf("DCID length = %d, want 8", pkt[5])
-	}
-	// The SNI must be inside the ENCRYPTED payload: decrypt with the
-	// client initial keys (derived from the returned DCID).
-	keys := quicDirectionKeys(quicInitialSecret(dcid), "client in")
-	plain, ok := quicDecryptInitial(pkt, keys)
-	if !ok {
-		t.Fatal("could not decrypt our own Initial")
-	}
-	if len(plain) == 0 || plain[0] != 0x06 {
-		t.Fatal("payload does not start with a CRYPTO frame")
-	}
-	if !containsBytes(plain, []byte("www.google.com")) {
-		t.Fatal("SNI not found in decrypted QUIC Initial payload")
-	}
-}
-
-// TestQUICKeyDerivation checks the RFC 9000 Initial key derivation
-// (HKDF-SHA256 + HKDF-Expand-Label) for a fixed DCID. The expected
-// values were cross-checked against an independent Python HKDF
-// implementation (which itself reproduces the RFC 5869 test vectors
-// exactly), so Go and Python agree on every derived key.
-func TestQUICKeyDerivation(t *testing.T) {
-	dcid, _ := hex.DecodeString("8394c8f03e515708")
-	secret := quicInitialSecret(dcid)
-	if got := hex.EncodeToString(secret); got != "9af7bb3bd416509efac6ff4d6a16684ba0ba6b9c79704175dc3e1ef0f9346f93" {
-		t.Fatalf("initial secret = %s", got)
-	}
-	client := quicDirectionKeys(secret, "client in")
-	if got := hex.EncodeToString(client.key); got != "6a19d12f6702dd968d0908774231be86" {
-		t.Fatalf("client key = %s", got)
-	}
-	if got := hex.EncodeToString(client.iv); got != "9506b44dcf60ed8027d0abbe" {
-		t.Fatalf("client iv = %s", got)
-	}
-	if got := hex.EncodeToString(client.hp); got != "a5623c660be49bd5a4ef771edd2c8345" {
-		t.Fatalf("client hp = %s", got)
-	}
-	server := quicDirectionKeys(secret, "server in")
-	if got := hex.EncodeToString(server.key); got != "a9cec113633f28274fa8af02168793bb" {
-		t.Fatalf("server key = %s", got)
-	}
-	if got := hex.EncodeToString(server.iv); got != "3ba66c6de1b1a1b09fcb5e30" {
-		t.Fatalf("server iv = %s", got)
-	}
-	if got := hex.EncodeToString(server.hp); got != "fd53aca59720dd36a23b2c3d67cdbd98" {
-		t.Fatalf("server hp = %s", got)
-	}
-}
-
-// encryptTestServerInitial builds a minimal server Initial packet with
-// the given keys (mirror of buildQUICInitial, server direction).
-func encryptTestServerInitial(keys quicKeys, dcid, scid, payload []byte) []byte {
-	var hdr []byte
-	hdr = append(hdr, 0xC0)
-	hdr = append(hdr, 0x00, 0x00, 0x00, 0x01)
-	hdr = append(hdr, byte(len(dcid)))
-	hdr = append(hdr, dcid...)
-	hdr = append(hdr, byte(len(scid)))
-	hdr = append(hdr, scid...)
-	hdr = append(hdr, 0x00) // token length 0
-	hdr = append(hdr, quicVarint(1+len(payload)+16)...)
-	hdr = append(hdr, 0x00) // packet number 0
-	aad := append([]byte(nil), hdr...)
-	block, _ := aes.NewCipher(keys.key)
-	gcm, _ := cipher.NewGCM(block)
-	var nonce [12]byte
-	copy(nonce[:], keys.iv)
-	sealed := gcm.Seal(nil, nonce[:], payload, aad)
-	hpBlock, _ := aes.NewCipher(keys.hp)
-	mask := make([]byte, 16)
-	hpBlock.Encrypt(mask, sealed[:16])
-	hdr[0] ^= mask[0] & 0x0F
-	hdr[len(hdr)-1] ^= mask[1]
-	return append(append([]byte(nil), hdr...), sealed...)
-}
-
-// TestQUICServerInitialRoundTrip: a server Initial encrypted with the
-// server keys must decrypt; a tampered one must not.
-func TestQUICServerInitialRoundTrip(t *testing.T) {
-	_, dcid := buildQUICInitial("example.com")
-	serverKeys := quicDirectionKeys(quicInitialSecret(dcid), "server in")
-	payload := []byte{0x06, 0x00, 0x03, 'a', 'b', 'c'}
-	pkt := encryptTestServerInitial(serverKeys, dcid, dcid, payload)
-	plain, ok := quicDecryptInitial(pkt, serverKeys)
-	if !ok {
-		t.Fatal("could not decrypt test server Initial")
-	}
-	if !bytes.Equal(plain, payload) {
-		t.Fatalf("decrypted payload = %v, want %v", plain, payload)
-	}
-	// Tamper with the ciphertext: AEAD must fail.
-	bad := append([]byte(nil), pkt...)
-	bad[len(bad)-1] ^= 0xFF
-	if _, ok := quicDecryptInitial(bad, serverKeys); ok {
-		t.Fatal("tampered server Initial decrypted — AEAD not checked")
-	}
-	// A packet with the wrong keys must not decrypt.
-	other := quicDirectionKeys(quicInitialSecret([]byte{1, 2, 3, 4, 5, 6, 7, 8}), "server in")
-	if _, ok := quicDecryptInitial(pkt, other); ok {
-		t.Fatal("server Initial decrypted with wrong keys")
-	}
-}
-
-// TestCheckSiteQUICNoDNS: an unresolvable domain returns one DOWN
-// site-quic result (the -sites -quic path must not fall back to TCP).
-func TestCheckSiteQUICNoDNS(t *testing.T) {
-	res := checkSiteQUIC("nonexistent.invalid", 300*time.Millisecond)
-	if len(res) != 1 {
-		t.Fatalf("got %d results, want 1", len(res))
-	}
-	if res[0].Open {
-		t.Fatalf("unexpected open result: %+v", res[0])
-	}
-	if res[0].Mode != "site-quic" {
-		t.Fatalf("mode = %q, want site-quic", res[0].Mode)
-	}
-}
-
-// TestRunSiteScanChecker: runSiteScan must use the checker it is given
-// (this is how -sites -quic reaches checkSiteQUIC).
-func TestRunSiteScanChecker(t *testing.T) {
-	stub := func(d string, _ time.Duration) []Result {
-		return []Result{{IP: "1.2.3.4", Port: 443, Open: true, Mode: "stub", Detail: d}}
-	}
-	open, all, total := runSiteScan([]string{"a.example", "b.example"}, scanConfig{workers: 2, timeout: time.Second}, stub)
-	if total != 2 || len(open) != 2 || len(all) != 2 {
-		t.Fatalf("total=%d open=%d all=%d, want 2/2/2", total, len(open), len(all))
-	}
-}
-
 func containsBytes(hay, needle []byte) bool {
 	for i := 0; i+len(needle) <= len(hay); i++ {
 		ok := true
@@ -538,13 +367,6 @@ func TestRandomLabel(t *testing.T) {
 	}
 	if l == randomLabel() && l == randomLabel() {
 		t.Fatal("random labels look fixed")
-	}
-}
-
-func TestSubdomainCandidates(t *testing.T) {
-	hosts := subdomainCandidates("example.com", []string{"www", "api", "", "# comment"})
-	if len(hosts) != 2 || hosts[0] != "www.example.com" || hosts[1] != "api.example.com" {
-		t.Fatalf("hosts = %v, want [www.example.com api.example.com]", hosts)
 	}
 }
 
@@ -783,46 +605,56 @@ func TestLoadResultsJSON(t *testing.T) {
 	}
 }
 
-// TestFinishSavesVerdictsAndTag: finish() must write the open files AND
-// a -verdicts.json with ALL results (including closed/timeout ones),
-// all stamped with the -tag label.
-func TestFinishSavesVerdictsAndTag(t *testing.T) {
+// TestFinishSavesTwoFiles: finish() must write exactly two JSON files —
+// <out>.json with only the open results, and <out>-verdicts.json with
+// ALL results (including closed/timeout ones) — all stamped with the
+// -tag label. No .txt, no CSV.
+func TestFinishSavesTwoFiles(t *testing.T) {
 	dir := t.TempDir()
 	cfg := scanConfig{out: filepath.Join(dir, "results"), tag: "foreign-server"}
-	open := []Result{{IP: "1.2.3.4", Port: 53, Open: true, Mode: "dns", Verdict: "clean"}}
+	open := []Result{
+		{IP: "1.2.3.4", Port: 53, Open: true, Mode: "dns", Verdict: "clean"},
+		{IP: "9.9.9.9", Port: 53, Open: true, Mode: "dns", Verdict: "hijacked"},
+	}
 	all := []Result{
 		{IP: "1.2.3.4", Port: 53, Open: true, Mode: "dns", Verdict: "clean"},
 		{IP: "5.6.7.8", Port: 53, Open: false, Mode: "dns", Verdict: "timeout"},
 		{IP: "9.9.9.9", Port: 53, Open: true, Mode: "dns", Verdict: "hijacked"},
 	}
 	finish(open, all, 3, cfg)
-	// Open files: only the open result.
 	gotOpen, err := loadResultsJSON(filepath.Join(dir, "results.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gotOpen) != 1 {
-		t.Fatalf("results.json has %d entries, want 1 (open only)", len(gotOpen))
+	if len(gotOpen) != 2 {
+		t.Fatalf("results.json has %d entries, want 2 (open only)", len(gotOpen))
 	}
-	// Verdicts file: all 3, all tagged.
+	for _, r := range gotOpen {
+		if !r.Open {
+			t.Fatalf("results.json must hold open results only, got %+v", r)
+		}
+	}
 	gotAll, err := loadResultsJSON(filepath.Join(dir, "results-verdicts.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(gotAll) != 3 {
-		t.Fatalf("results-verdicts.json has %d entries, want 3", len(gotAll))
-	}
-	for _, r := range gotAll {
-		if r.Tag != "foreign-server" {
-			t.Fatalf("result %+v missing tag", r)
-		}
+		t.Fatalf("results-verdicts.json has %d entries, want 3 (all verdicts)", len(gotAll))
 	}
 	verdicts := map[string]bool{}
 	for _, r := range gotAll {
 		verdicts[r.Verdict] = true
+		if r.Tag != "foreign-server" {
+			t.Fatalf("result %+v missing tag", r)
+		}
 	}
 	if !verdicts["timeout"] || !verdicts["hijacked"] || !verdicts["clean"] {
 		t.Fatalf("verdicts file missing a verdict: %v", verdicts)
+	}
+	for _, extra := range []string{"results.txt", "results.csv", "results-verdicts.csv"} {
+		if _, err := os.Stat(filepath.Join(dir, extra)); !os.IsNotExist(err) {
+			t.Fatalf("finish() must not write %s", extra)
+		}
 	}
 }
 
@@ -919,48 +751,34 @@ func TestMenuAskIntAndBool(t *testing.T) {
 	}
 }
 
-func TestMenuMoreTools(t *testing.T) {
-	// 0 goes straight back to the main menu.
-	m := newTestMenu("0\n")
-	m.menuMoreTools()
+func TestAskView(t *testing.T) {
+	// "خارج" (2) remembers abroad; a second call asks nothing.
+	m := newTestMenu("2\n")
+	ok := m.askView()
+	if !ok || m.inIran || !m.viewSet {
+		t.Fatalf("askView(\"2\") = %v inIran=%v viewSet=%v, want true/false/true", ok, m.inIran, m.viewSet)
+	}
+	// A second call on the SAME menu asks nothing.
+	if !m.askView() {
+		t.Fatal("askView must not read input once the view is set")
+	}
 	if m.eof {
-		t.Fatal("menuMoreTools(\"0\") must not set eof")
+		t.Fatal("askView must not set eof when the view is already set")
 	}
-	// A tool runs, then the submenu shows again; 0 backs out.
-	// Item 2 is Diff; missing files print an error and return.
-	m = newTestMenu("2\nno-such-old.json\nno-such-new.json\n0\n")
-	m.menuMoreTools()
-	if m.eof {
-		t.Fatal("menuMoreTools(diff then 0) must not set eof")
+	// "ایران" (1) remembers Iran.
+	m = newTestMenu("1\n")
+	if !m.askView() || !m.inIran || !m.viewSet {
+		t.Fatalf("askView(\"1\") inIran=%v viewSet=%v, want true/true", m.inIran, m.viewSet)
 	}
-	// EOF backs out instead of looping forever.
+	// 0 backs out and does not remember anything.
+	m = newTestMenu("0\n")
+	if m.askView() || m.viewSet {
+		t.Fatal("askView(\"0\") must return false without setting the view")
+	}
+	// EOF backs out too.
 	m = newTestMenu("")
-	m.menuMoreTools()
-	if !m.eof {
-		t.Fatal("menuMoreTools(EOF) must set eof")
-	}
-}
-
-func TestMenuPickModeTCP(t *testing.T) {
-	// Mode 1 (TCP) + Enter for the default ports 443,53,80.
-	m := newTestMenu("1\n\n")
-	jobs, check, ok := m.menuPickMode([]string{"1.2.3.4", "5.6.7.8"})
-	if !ok || check == nil {
-		t.Fatal("menuPickMode must accept TCP mode")
-	}
-	if len(jobs) != 6 { // 2 IPs x 3 ports
-		t.Fatalf("jobs = %d, want 6", len(jobs))
-	}
-	// Mode 4 (QUIC) needs an SNI answer too.
-	m = newTestMenu("4\n\n")
-	jobs, check, ok = m.menuPickMode([]string{"1.2.3.4"})
-	if !ok || check == nil || len(jobs) != 1 || jobs[0].port != 443 {
-		t.Fatalf("menuPickMode QUIC: ok=%v jobs=%v", ok, jobs)
-	}
-	// EOF backs out instead of building jobs.
-	m = newTestMenu("")
-	if _, _, ok := m.menuPickMode([]string{"1.2.3.4"}); ok {
-		t.Fatal("menuPickMode on EOF must return ok=false")
+	if m.askView() || !m.eof {
+		t.Fatal("askView(EOF) must return false and set eof")
 	}
 }
 
@@ -978,28 +796,6 @@ func TestIsTerminalFile(t *testing.T) {
 	defer f.Close()
 	if isTerminalFile(f) {
 		t.Fatal("a regular file must not count as a terminal")
-	}
-}
-
-func TestRunDiffError(t *testing.T) {
-	// Missing files must return an error — the menu prints it and
-	// goes back to the list instead of the program exiting.
-	if err := runDiff("no-such-old.json", "no-such-new.json"); err == nil {
-		t.Fatal("runDiff with missing files must return an error")
-	}
-	dir := t.TempDir()
-	oldP := filepath.Join(dir, "old.json")
-	newP := filepath.Join(dir, "new.json")
-	oldRes := []Result{{IP: "1.2.3.4", Port: 443, Open: true, Mode: "tcp", Verdict: "clean"}}
-	newRes := []Result{{IP: "1.2.3.4", Port: 443, Open: false, Mode: "tcp", Verdict: "timeout"}}
-	if err := saveJSON(oldP, oldRes); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveJSON(newP, newRes); err != nil {
-		t.Fatal(err)
-	}
-	if err := runDiff(oldP, newP); err != nil {
-		t.Fatalf("runDiff on two valid files: %v", err)
 	}
 }
 
