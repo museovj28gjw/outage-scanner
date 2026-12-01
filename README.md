@@ -353,3 +353,94 @@ were added; the resolver sweep (option 2) now does the deep hijack check.
 - **MX / NS as default query types**: available via `-qtypes`, but not
   default — A/AAAA is enough to judge a resolver, and more queries
   per resolver would slow the sweep.
+
+---
+
+## Version 4 — what changed / نسخه ۴ — چه چیزی عوض شد
+
+v4 fixes the bugs a real-network test on a foreign server found in v3,
+and adds the analytical features the review asked for. All v3 flags and
+the menu still work; v4 only fixes and adds. `go vet` clean, 28 tests pass.
+
+### Correctness fixes / رفع باگ‌ها
+
+- **QUIC probe now really works.** v3 sent an *unencrypted* Initial,
+  which real QUIC servers drop silently (RFC 9000) — so it always
+  reported no-response. v4 builds a proper encrypted Initial: HKDF-SHA256
+  + AES-128-GCM + header protection, stdlib only, and *verifies* the
+  server's Initial reply by decrypting it (a verified reply is the
+  strongest proof a QUIC stack is listening). It also retries once on
+  timeout, and `-sites -quic` now really probes QUIC instead of silently
+  running the TCP+TLS site check.
+- **DoH fixed — it could never work in v3.** The HTTP status parser used
+  `fmt.Sscanf(line, "HTTP/%*s %d", ...)` — but Go's Scanf has no `%*`
+  assignment suppression, so it errored and the status stayed 0, and
+  every DoH query failed with "DoH HTTP status 0" for *every* resolver.
+  Fixed by parsing the status line directly. Also: per-resolver DoH
+  hostnames (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`) instead
+  of hardcoding `dns.google` for all, with a `dns.google` fallback when a
+  resolver's own hostname rejects HTTP/1.1 (Quad9 answers 505 to it),
+  one TLS connection reused for both qtypes, and the real error kept in
+  the result Detail so a failure is diagnosable.
+- **CIDR bugs:** `-cidr 1.2.3.5/30` now starts at the network address
+  (1.2.3.4) instead of shifting the range; IPv6 CIDRs return a clear
+  error instead of panicking; a `/8` is rejected *before* allocating
+  16M IPs.
+- **UDP retry + EDNS fallback:** DNS queries retry once on timeout (lost
+  packets no longer mark live resolvers dead); a DO-bit query that gets
+  no answer is retried once as a plain query before the resolver is
+  called dead.
+
+### Analytical value / ارزش تحلیلی
+
+- **All verdicts are saved now.** `results-verdicts.json` (and
+  `results-verdicts.csv` with `-csv`) holds *every* result —
+  hijacked/filtered/refused/timeout included — not just the open ones.
+  `results.json` keeps its old open-only format.
+- **Stratified range sampling:** a sample from `iran-ranges.txt` now
+  takes a fair share from *every* range (round-robin), not only from
+  the first ranges in file order.
+- **Site mode proves the page loads:** after the TLS handshake it does
+  a real HTTP GET and records the status (`http=200`, ...); a handshake
+  alone is no longer "open". It also dials only once per IP (v3 dialled
+  twice: plain TCP, then a fresh TLS dial).
+- **Control resolvers fetch AAAA too** (v3 fetched A only) and are
+  queried **in parallel**; the verdict now matches answers against
+  control A *and* AAAA addresses.
+- **Diff mode:** `-diff old.json,new.json` compares two results files
+  and prints newly open, newly closed and verdict changes.
+- **Second probe domain:** `-dns2 cloudflare.com` runs the resolver
+  sweep against a second domain as well, for more accurate verdicts.
+- **`-tag` flag:** `-tag foreign-server` stamps a label on every result
+  in the output files, so you know where a scan ran from.
+
+### Small optimizations / بهینه‌سازی‌های کوچک
+
+- DoH reuses one TLS connection for both qtypes (see above).
+- `-rate` now applies in site, subdomain and reverse modes too (v3 only
+  rate-limited `runJobs`).
+- One UDP socket per (resolver, check) instead of a fresh socket per
+  query (a shared `dnsClient` for the deep check's A + AAAA + wildcard
+  probes and for the control's A + AAAA).
+- SNI errors are classified like dial errors: a refused port is
+  `closed`, a real timeout is `timeout` (v3 called everything `timeout`).
+
+### Deliberately NOT added (still) / هنوز عمداً اضافه نشد
+
+SQLite, TUI, Android app, internet-wide scanning, JA3, TLS-fragmentation
+bypass — same reasons as v3. The scanner stays one Go file, stdlib only.
+
+### New flags / پرچم‌های جدید
+
+| Flag | Default | Meaning / معنی |
+|---|---|---|
+| `-tag` | _(empty)_ | Label stamped on results, e.g. `foreign-server` / برچسب اسکن |
+| `-dns2` | _(empty)_ | Second probe domain for resolver sweeps / دامنه دوم برای تست |
+| `-diff` | _(empty)_ | Compare two results files: `-diff old.json,new.json` / مقایسه دو خروجی |
+
+### Live re-test still needed / هنوز باید روی سرور واقعی تست شود
+
+The sandbox blocks direct TCP/UDP, so the live behaviour of the QUIC
+and DoH fixes against real servers (Google/Cloudflare/Quad9) still needs
+one run on the foreign server: a 3-resolver sweep with `-dot -doh` and a
+`-sites` run with `-quic`.

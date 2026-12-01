@@ -47,8 +47,12 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/ecdh"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -82,6 +86,7 @@ type Result struct {
 	Answers   []string `json:"answers,omitempty"` // v3: DNS answer IPs (A + AAAA)
 	DNSSEC    bool     `json:"dnssec,omitempty"`  // v3: AD bit seen in the reply
 	EDNS      bool     `json:"edns,omitempty"`    // v3: OPT record seen in the reply
+	Tag       string   `json:"tag,omitempty"`     // v4: -tag label (where the scan ran from)
 }
 
 // job is one single check: an IP + port, plus the SNI/domain it needs.
@@ -104,6 +109,7 @@ type scanConfig struct {
 	csvOut  bool
 	yes     bool // skip big-scan confirmations
 	dataDir string
+	tag     string // v4: -tag label stamped on every result
 }
 
 func main() {
@@ -133,10 +139,14 @@ func main() {
 	controlFlag := flag.String("control", "8.8.8.8,1.1.1.1", "trusted control resolvers for hijack comparison")
 	dotFlag := flag.Bool("dot", false, "also test DNS-over-TLS on port 853 (sweeps and -list)")
 	dohFlag := flag.Bool("doh", false, "also test DNS-over-HTTPS on port 443 (sweeps and -list)")
-	quicFlag := flag.Bool("quic", false, "QUIC probe: send a QUIC Initial to UDP/443 instead of TCP")
+	quicFlag := flag.Bool("quic", false, "QUIC probe: send a QUIC Initial to UDP/443 instead of TCP (works with -cidr and with -sites)")
 	subdomainsFlag := flag.String("subdomains", "", "subdomain bug-host scan for a base domain, e.g. example.com")
 	subdomainsFileFlag := flag.String("subdomains-file", "", "prefix list for -subdomains (default data/subdomains.txt)")
 	reverseFlag := flag.Bool("reverse", false, "reverse IP: group -sites domains by resolved IP")
+	// --- v4 flags ---
+	tagFlag := flag.String("tag", "", "label for this scan (e.g. foreign-server), saved in results.json")
+	dns2Flag := flag.String("dns2", "", "second probe domain for resolver sweeps (accuracy: a resolver must answer both), e.g. cloudflare.com")
+	diffFlag := flag.String("diff", "", "diff mode: compare two results files, e.g. -diff old.json,new.json (no scan, just the changes)")
 	flag.Parse()
 
 	// Which flags did the user actually set? If none, show the menu.
@@ -155,6 +165,17 @@ func main() {
 		csvOut:  *csvFlag,
 		yes:     *yesFlag,
 		dataDir: *dataFlag,
+		tag:     *tagFlag,
+	}
+
+	// --- diff mode (v4): compare two results files, no scan ---
+	if *diffFlag != "" {
+		parts := strings.SplitN(*diffFlag, ",", 2)
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			fatalf("-diff needs two files: -diff old.json,new.json")
+		}
+		runDiff(parts[0], parts[1])
+		return
 	}
 
 	// --- site mode ---
@@ -163,9 +184,15 @@ func main() {
 		if err != nil {
 			fatalf("cannot read sites file %q: %v", *sitesFlag, err)
 		}
-		fmt.Printf("mode=site file=%s domains=%d workers=%d timeout=%s\n", *sitesFlag, len(domains), cfg.workers, cfg.timeout)
-		open, total := runSiteScan(domains, cfg)
-		finish(open, total, cfg)
+		check := checkSite
+		mode := "site"
+		if *quicFlag {
+			check = checkSiteQUIC
+			mode = "site-quic"
+		}
+		fmt.Printf("mode=%s file=%s domains=%d workers=%d timeout=%s\n", mode, *sitesFlag, len(domains), cfg.workers, cfg.timeout)
+		open, all, total := runSiteScan(domains, cfg, check)
+		finish(open, all, total, cfg)
 		return
 	}
 
@@ -194,8 +221,8 @@ func main() {
 			fatalf("cannot read prefixes file %q: %v", prefixFile, err)
 		}
 		fmt.Printf("mode=subdomains domain=%s prefixes=%d workers=%d timeout=%s\n", *subdomainsFlag, len(prefixes), cfg.workers, cfg.timeout)
-		open, total := runSubdomainScan(*subdomainsFlag, prefixes, cfg)
-		finish(open, total, cfg)
+		open, all, total := runSubdomainScan(*subdomainsFlag, prefixes, cfg)
+		finish(open, all, total, cfg)
 		return
 	}
 
@@ -207,8 +234,8 @@ func main() {
 		}
 		mode, check := pickChecker(*dnsFlag, *sniFlag, cfg.timeout)
 		fmt.Printf("mode=recheck+%s file=%s targets=%d workers=%d timeout=%s\n", mode, *recheckFlag, len(jobs), cfg.workers, cfg.timeout)
-		open, total := runJobs(jobs, cfg, check)
-		finish(open, total, cfg)
+		open, all, total := runJobs(jobs, cfg, check)
+		finish(open, all, total, cfg)
 		return
 	}
 
@@ -261,6 +288,7 @@ func main() {
 			o2, a2 := runJobsCollect(dotJobs, cfg, dotCheck)
 			printVerdicts(a2)
 			open = append(open, o2...)
+			all = append(all, a2...)
 			total += len(dotJobs)
 		}
 		if *dohFlag {
@@ -273,9 +301,24 @@ func main() {
 			o2, a2 := runJobsCollect(dohJobs, cfg, dohCheck)
 			printVerdicts(a2)
 			open = append(open, o2...)
+			all = append(all, a2...)
 			total += len(dohJobs)
 		}
-		finish(open, total, cfg)
+		// Second probe domain (v4, -dns2): the same resolvers against a
+		// second domain. A resolver that hijacks one domain but not the
+		// other is suspicious; two domains make the verdicts more accurate.
+		if *dns2Flag != "" {
+			fmt.Printf("--- Second probe domain: %s ---\n", *dns2Flag)
+			control2 := resolveControl(*dns2Flag, controls, cfg.timeout)
+			dc2 := dc
+			dc2.domain = *dns2Flag
+			o2, a2 := runJobsCollect(jobs, cfg, dnsDeepChecker(dc2, control2))
+			printVerdicts(a2)
+			open = append(open, o2...)
+			all = append(all, a2...)
+			total += len(jobs)
+		}
+		finish(open, all, total, cfg)
 		return
 	}
 
@@ -301,7 +344,7 @@ func main() {
 		if bad > 0 {
 			fmt.Printf("warning: skipped %d invalid lines in %s\n", bad, *listFlag)
 		}
-		var open []Result
+		var open, all []Result
 		total := 0
 		if *dotFlag {
 			jobs := make([]job, 0, len(ips))
@@ -312,6 +355,7 @@ func main() {
 			o, a := runJobsCollect(jobs, cfg, func(j job) Result { return checkDoT(j.ip, domain, qtypes, control, cfg.timeout) })
 			printVerdicts(a)
 			open = append(open, o...)
+			all = append(all, a...)
 			total += len(jobs)
 		}
 		if *dohFlag {
@@ -323,9 +367,10 @@ func main() {
 			o, a := runJobsCollect(jobs, cfg, func(j job) Result { return checkDoH(j.ip, domain, qtypes, control, cfg.timeout) })
 			printVerdicts(a)
 			open = append(open, o...)
+			all = append(all, a...)
 			total += len(jobs)
 		}
-		finish(open, total, cfg)
+		finish(open, all, total, cfg)
 		return
 	}
 
@@ -417,8 +462,8 @@ func main() {
 	}
 
 	guardSize(len(jobs), cfg)
-	open, total := runJobs(jobs, cfg, check)
-	finish(open, total, cfg)
+	open, all, total := runJobs(jobs, cfg, check)
+	finish(open, all, total, cfg)
 }
 
 func fatalf(format string, args ...any) {
@@ -451,7 +496,20 @@ func guardSize(jobs int, cfg scanConfig) {
 }
 
 // finish prints the summary and saves the open results.
-func finish(open []Result, total int, cfg scanConfig) {
+// finish saves the OPEN results (as before) plus, new in v4, ALL results
+// with their verdicts — hijacked/filtered/refused/timeout included —
+// to <out>-verdicts.json (and <out>-verdicts.csv with -csv). The open
+// files keep their old format so existing tooling still works.
+func finish(open, all []Result, total int, cfg scanConfig) {
+	// Stamp the -tag label on every result before saving (v4).
+	if cfg.tag != "" {
+		for i := range open {
+			open[i].Tag = cfg.tag
+		}
+		for i := range all {
+			all[i].Tag = cfg.tag
+		}
+	}
 	fmt.Printf("\nDone: %d checks, %d open.\n", total, len(open))
 	if err := saveText(cfg.out+".txt", open); err != nil {
 		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+".txt", err)
@@ -460,11 +518,21 @@ func finish(open []Result, total int, cfg scanConfig) {
 		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+".json", err)
 	}
 	fmt.Printf("Saved open results to %s.txt and %s.json\n", cfg.out, cfg.out)
+	if err := saveJSON(cfg.out+"-verdicts.json", all); err != nil {
+		fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+"-verdicts.json", err)
+	} else {
+		fmt.Printf("Saved all %d verdicts to %s-verdicts.json\n", len(all), cfg.out)
+	}
 	if cfg.csvOut {
 		if err := saveCSV(cfg.out+".csv", open); err != nil {
 			fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+".csv", err)
 		} else {
 			fmt.Printf("Saved open results to %s.csv\n", cfg.out)
+		}
+		if err := saveCSV(cfg.out+"-verdicts.csv", all); err != nil {
+			fmt.Fprintf(os.Stderr, "cannot write %s: %v\n", cfg.out+"-verdicts.csv", err)
+		} else {
+			fmt.Printf("Saved all verdicts to %s-verdicts.csv\n", cfg.out)
 		}
 	}
 }
@@ -473,30 +541,42 @@ func finish(open []Result, total int, cfg scanConfig) {
 // Target lists
 // ---------------------------------------------------------------------------
 
+// maxCIDRSize is the largest range expandCIDR will build (65536 = a /16).
+// Anything bigger must be sampled with -ranges instead.
+const maxCIDRSize = 65536
+
 // expandCIDR turns "1.2.3.0/24" into a list of IP strings.
 // For normal ranges it skips the network and broadcast address.
+// v4: the given IP is masked to the network address first, so
+// "1.2.3.5/30" starts at 1.2.3.4 and never scans outside the range.
+// IPv6 is rejected with a clear error (the scanner is IPv4-only), and
+// the size guard runs BEFORE building the list, so a /8 is refused
+// without allocating 16 million strings.
 func expandCIDR(cidr string) ([]string, error) {
-	ip, ipnet, err := net.ParseCIDR(cidr)
+	_, ipnet, err := net.ParseCIDR(cidr)
 	if err != nil {
 		return nil, err
 	}
+	if ipnet.IP.To4() == nil {
+		return nil, fmt.Errorf("IPv6 CIDR %q not supported (scanner is IPv4-only)", cidr)
+	}
 	ones, bits := ipnet.Mask.Size()
 	hostBits := bits - ones
+	if hostBits > 16 {
+		return nil, fmt.Errorf("range too big: /%d has %d IPs (max %d). Use a smaller CIDR or -ranges with -max-ips.", ones, 1<<uint(hostBits), maxCIDRSize)
+	}
 	count := 1 << hostBits // 2^hostBits, e.g. /24 -> 256
+	base := binary.BigEndian.Uint32(ipnet.IP.To4())
 
-	var out []string
+	out := make([]string, 0, count)
 	for i := 0; i < count; i++ {
-		// Copy the network address and add i to it.
-		next := make(net.IP, len(ip))
-		copy(next, ip)
-		// Add i to the last 4 bytes (IPv4).
-		v := binary.BigEndian.Uint32(next.To4()) + uint32(i)
-		binary.BigEndian.PutUint32(next.To4(), v)
 		// Skip network (.0) and broadcast (.255) for ranges bigger than /31.
 		if count > 2 && (i == 0 || i == count-1) {
 			continue
 		}
-		out = append(out, next.String())
+		ip := make(net.IP, 4)
+		binary.BigEndian.PutUint32(ip, base+uint32(i))
+		out = append(out, ip.String())
 	}
 	return out, nil
 }
@@ -510,6 +590,9 @@ func cidrIPs(cidr string, max int) ([]string, error) {
 	_, ipnet, err := net.ParseCIDR(cidr)
 	if err != nil {
 		return nil, err
+	}
+	if ipnet.IP.To4() == nil {
+		return nil, fmt.Errorf("IPv6 CIDR %q not supported (scanner is IPv4-only)", cidr)
 	}
 	ones, bits := ipnet.Mask.Size()
 	hostBits := bits - ones
@@ -557,6 +640,12 @@ func cidrIPs(cidr string, max int) ([]string, error) {
 // sampleRanges reads a file of CIDRs (one per line, # = comment) and takes
 // at most maxIPs addresses from it, in file order unless shuffle is set.
 // The full Iran file holds ~10.8 million IPs — this never takes all of it.
+// sampleRanges takes up to maxIPs IPs from a file of CIDRs, STRATIFIED:
+// every range gets a fair share instead of the first ranges swallowing
+// the whole sample (v3 took IPs in file order, so a 1000-IP sample came
+// only from the first 2 of 1976 Iran ranges). cidrIPs is prefix-stable
+// (it walks lo,hi,lo+1,hi-1,...), so taking a larger n from a range
+// and skipping the first `taken` entries yields exactly the new IPs.
 func sampleRanges(path string, maxIPs int, shuffle bool) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -582,18 +671,75 @@ func sampleRanges(path string, maxIPs int, shuffle bool) ([]string, error) {
 	if maxIPs <= 0 {
 		return nil, fmt.Errorf("-max-ips must be positive")
 	}
+	if len(cidrs) == 0 {
+		return nil, fmt.Errorf("no CIDRs in %s", path)
+	}
+	// Per-range usable size (so we know which ranges still have IPs).
+	usable := make([]int, len(cidrs))
+	for i, c := range cidrs {
+		_, ipnet, _ := net.ParseCIDR(c)
+		ones, bits := ipnet.Mask.Size()
+		count := 1 << uint(bits-ones)
+		u := count
+		if count > 2 {
+			u -= 2 // skip network + broadcast
+		}
+		if u < 0 {
+			u = 0
+		}
+		usable[i] = u
+	}
+	// Pass 1: a fair quota from every range.
+	quota := maxIPs / len(cidrs)
+	if quota < 1 {
+		quota = 1
+	}
+	taken := make([]int, len(cidrs))
 	var out []string
-	remaining := maxIPs
-	for _, c := range cidrs {
-		if remaining <= 0 {
+	for i, c := range cidrs {
+		if len(out) >= maxIPs {
 			break
 		}
-		ips, err := cidrIPs(c, remaining)
+		n := quota
+		if n > usable[i] {
+			n = usable[i]
+		}
+		if n > maxIPs-len(out) {
+			n = maxIPs - len(out)
+		}
+		ips, err := cidrIPs(c, n)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, ips...)
-		remaining -= len(ips)
+		taken[i] = len(ips)
+	}
+	// Pass 2+: ranges with spare capacity give more, round-robin, until
+	// the sample is full or every range is exhausted.
+	for len(out) < maxIPs {
+		progress := false
+		for i, c := range cidrs {
+			if len(out) >= maxIPs {
+				break
+			}
+			if taken[i] >= usable[i] {
+				continue
+			}
+			extra := 1
+			if extra > maxIPs-len(out) {
+				extra = maxIPs - len(out)
+			}
+			ips, err := cidrIPs(c, taken[i]+extra)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, ips[taken[i]:]...)
+			taken[i] = len(ips)
+			progress = true
+		}
+		if !progress {
+			break
+		}
 	}
 	if shuffle {
 		mrand.Seed(time.Now().UnixNano())
@@ -758,9 +904,21 @@ func parsePorts(s string) ([]int, error) {
 
 // runJobs runs every job through the checker with a worker pool,
 // an optional rate limit, and progress lines. Returns the open results.
-func runJobs(jobs []job, cfg scanConfig, check checker) ([]Result, int) {
-	open, _ := runJobsCollect(jobs, cfg, check)
-	return open, len(jobs)
+func runJobs(jobs []job, cfg scanConfig, check checker) ([]Result, []Result, int) {
+	open, all := runJobsCollect(jobs, cfg, check)
+	return open, all, len(jobs)
+}
+
+// rateTicker returns a tick channel that fires cfg.rate times per second
+// (the -rate limiter), or nil when -rate is not set (unlimited). The
+// returned func stops the ticker. v3 only rate-limited runJobs; site,
+// subdomain and reverse scans sent as fast as possible (item 17).
+func rateTicker(cfg scanConfig) (<-chan time.Time, func()) {
+	if cfg.rate <= 0 {
+		return nil, func() {}
+	}
+	t := time.NewTicker(time.Second / time.Duration(cfg.rate))
+	return t.C, t.Stop
 }
 
 // runJobsCollect is runJobs but also returns every result (open + closed),
@@ -781,13 +939,9 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 	}
 
 	// The sender is the rate limiter: one job per tick, if -rate is set.
+	tick, stopTick := rateTicker(cfg)
 	go func() {
-		var tick <-chan time.Time
-		if cfg.rate > 0 {
-			t := time.NewTicker(time.Second / time.Duration(cfg.rate))
-			defer t.Stop()
-			tick = t.C
-		}
+		defer stopTick()
 		for _, j := range jobs {
 			if tick != nil {
 				<-tick
@@ -816,6 +970,123 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		}
 	}
 	return open, all
+}
+
+// loadResultsJSON reads a results.json file (the array finish() writes).
+func loadResultsJSON(path string) ([]Result, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var res []Result
+	if err := json.Unmarshal(data, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// runDiff compares two results files (v4, -diff old.json,new.json) and
+// prints what changed since the first run: newly open, newly closed,
+// and verdict changes (e.g. clean -> hijacked). Results are keyed by
+// ip:port:mode so the same target is compared with itself.
+func runDiff(oldPath, newPath string) {
+	oldRes, err := loadResultsJSON(oldPath)
+	if err != nil {
+		fatalf("cannot read %s: %v", oldPath, err)
+	}
+	newRes, err := loadResultsJSON(newPath)
+	if err != nil {
+		fatalf("cannot read %s: %v", newPath, err)
+	}
+	type key struct {
+		ip   string
+		port int
+		mode string
+	}
+	oldMap := map[key]Result{}
+	for _, r := range oldRes {
+		oldMap[key{r.IP, r.Port, r.Mode}] = r
+	}
+	newMap := map[key]Result{}
+	for _, r := range newRes {
+		newMap[key{r.IP, r.Port, r.Mode}] = r
+	}
+	var added, removed []Result
+	type change struct {
+		k          key
+		oldVerdict string
+		newVerdict string
+		oldOpen    bool
+		newOpen    bool
+	}
+	var changed []change
+	for k, nr := range newMap {
+		or, ok := oldMap[k]
+		if !ok {
+			added = append(added, nr)
+			continue
+		}
+		if or.Open != nr.Open || or.Verdict != nr.Verdict {
+			changed = append(changed, change{k, or.Verdict, nr.Verdict, or.Open, nr.Open})
+		}
+	}
+	for k, or := range oldMap {
+		if _, ok := newMap[k]; !ok {
+			removed = append(removed, or)
+		}
+	}
+	nNewOpen, nNewClosed := 0, 0
+	for _, r := range added {
+		if r.Open {
+			nNewOpen++
+		}
+	}
+	for _, c := range changed {
+		if c.oldOpen && !c.newOpen {
+			nNewClosed++
+		}
+		if !c.oldOpen && c.newOpen {
+			nNewOpen++
+		}
+	}
+	fmt.Printf("Diff: %s (%d results) -> %s (%d results)\n", oldPath, len(oldRes), newPath, len(newRes))
+	fmt.Printf("Summary: +%d open, -%d closed, %d verdict changes, %d gone\n", nNewOpen, nNewClosed, len(changed), len(removed))
+	if nNewOpen > 0 {
+		fmt.Println("\nNewly open:")
+		for _, r := range added {
+			if r.Open {
+				fmt.Printf("  + %s:%d [%s] %s %s\n", r.IP, r.Port, r.Mode, r.Verdict, r.Detail)
+			}
+		}
+		for _, c := range changed {
+			if !c.oldOpen && c.newOpen {
+				fmt.Printf("  + %s:%d [%s] %s (was %s)\n", c.k.ip, c.k.port, c.k.mode, c.newVerdict, c.oldVerdict)
+			}
+		}
+	}
+	if len(changed) > 0 {
+		fmt.Println("\nVerdict changed:")
+		for _, c := range changed {
+			fmt.Printf("  ~ %s:%d [%s] %s (open=%v) -> %s (open=%v)\n", c.k.ip, c.k.port, c.k.mode, c.oldVerdict, c.oldOpen, c.newVerdict, c.newOpen)
+		}
+	}
+	if len(removed) > 0 {
+		fmt.Println("\nGone (in old, not in new):")
+		for _, r := range removed {
+			fmt.Printf("  - %s:%d [%s] %s\n", r.IP, r.Port, r.Mode, r.Verdict)
+		}
+	}
+}
+
+// countOpen counts open results in a slice.
+func countOpen(rs []Result) int {
+	n := 0
+	for _, r := range rs {
+		if r.Open {
+			n++
+		}
+	}
+	return n
 }
 
 // printVerdicts prints a count of each verdict across ALL results
@@ -876,8 +1147,9 @@ func printFastest(open []Result, n int) {
 	}
 }
 
-// runSiteScan tests every domain (resolve + TCP 443 + TLS) with a pool.
-func runSiteScan(domains []string, cfg scanConfig) ([]Result, int) {
+// runSiteScan tests every domain with the given checker (checkSite for
+// TCP+TLS, checkSiteQUIC for QUIC) using a worker pool.
+func runSiteScan(domains []string, cfg scanConfig, check func(string, time.Duration) []Result) ([]Result, []Result, int) {
 	jobsCh := make(chan string)
 	resultsCh := make(chan []Result)
 	var wg sync.WaitGroup
@@ -893,12 +1165,18 @@ func runSiteScan(domains []string, cfg scanConfig) ([]Result, int) {
 		go func() {
 			defer wg.Done()
 			for d := range jobsCh {
-				resultsCh <- checkSite(d, cfg.timeout)
+				resultsCh <- check(d, cfg.timeout)
 			}
 		}()
 	}
+	// The sender is the rate limiter: one domain per tick, if -rate is set.
+	tick, stopTick := rateTicker(cfg)
 	go func() {
+		defer stopTick()
 		for _, d := range domains {
+			if tick != nil {
+				<-tick
+			}
 			jobsCh <- d
 		}
 		close(jobsCh)
@@ -908,11 +1186,12 @@ func runSiteScan(domains []string, cfg scanConfig) ([]Result, int) {
 		close(resultsCh)
 	}()
 
-	var open []Result
+	var open, all []Result
 	total := 0
 	for res := range resultsCh {
 		for _, r := range res {
 			total++
+			all = append(all, r)
 			if r.Open {
 				open = append(open, r)
 				fmt.Printf("OPEN  %s:%d  %dms  [%s] %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, r.Detail)
@@ -921,7 +1200,7 @@ func runSiteScan(domains []string, cfg scanConfig) ([]Result, int) {
 			}
 		}
 	}
-	return open, total
+	return open, all, total
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,22 +1486,72 @@ func parseDNSResponse(buf []byte) (rcode int, answers int, ips []string, err err
 
 // queryDNSFull asks one resolver for a domain + qtype and returns the
 // full reply (answers, AD bit, EDNS flag).
-func queryDNSFull(resolverIP, domain string, qtype uint16, dnssec bool, timeout time.Duration) (dnsReply, error) {
+// dnsClient is one connected UDP socket to a resolver, reused for every
+// query of a single check (item 19). v3 opened a fresh socket per query.
+// A connected UDP socket is bound to one peer, so one socket per
+// (resolver, check) is the practical sharing unit: checkDNSDeep's A +
+// AAAA + wildcard probes and resolveControl's A + AAAA all ride on one.
+type dnsClient struct {
+	conn    net.Conn
+	timeout time.Duration
+}
+
+// newDNSClient dials one UDP socket to a resolver.
+func newDNSClient(resolverIP string, timeout time.Duration) (*dnsClient, error) {
 	conn, err := net.DialTimeout("udp", net.JoinHostPort(resolverIP, "53"), timeout)
 	if err != nil {
-		return dnsReply{}, err
+		return nil, err
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	if _, err := conn.Write(buildDNSQueryType(domain, qtype, dnssec)); err != nil {
-		return dnsReply{}, err
+	return &dnsClient{conn: conn, timeout: timeout}, nil
+}
+
+func (c *dnsClient) close() { c.conn.Close() }
+
+// query sends one DNS query over the shared socket and parses the reply.
+// One retry on timeout (item 8): a lost UDP packet must not mark a
+// live resolver dead. Non-timeout errors are returned at once.
+func (c *dnsClient) query(domain string, qtype uint16, dnssec bool) (dnsReply, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		c.conn.SetDeadline(time.Now().Add(c.timeout))
+		if _, err := c.conn.Write(buildDNSQueryType(domain, qtype, dnssec)); err != nil {
+			return dnsReply{}, err
+		}
+		buf := make([]byte, 4096)
+		n, err := c.conn.Read(buf)
+		if err != nil {
+			lastErr = err
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return dnsReply{}, err
+		}
+		return parseDNSResponseFull(buf[:n])
 	}
-	buf := make([]byte, 4096)
-	n, err := conn.Read(buf)
+	return dnsReply{}, lastErr
+}
+
+// queryEDNS tries the DO-bit query first; if it gets no answer at all,
+// it retries once with a plain query before giving up (item 9: some
+// resolvers drop DO-bit queries entirely, and that is not a dead resolver).
+func (c *dnsClient) queryEDNS(domain string, qtype uint16) (dnsReply, error) {
+	rep, err := c.query(domain, qtype, true)
+	if err != nil {
+		rep, err = c.query(domain, qtype, false)
+	}
+	return rep, err
+}
+
+// queryDNSFull asks one resolver for one qtype and returns the full reply.
+// A thin wrapper over dnsClient for single-query callers.
+func queryDNSFull(resolverIP, domain string, qtype uint16, dnssec bool, timeout time.Duration) (dnsReply, error) {
+	c, err := newDNSClient(resolverIP, timeout)
 	if err != nil {
 		return dnsReply{}, err
 	}
-	return parseDNSResponseFull(buf[:n])
+	defer c.close()
+	return c.query(domain, qtype, dnssec)
 }
 
 // controlSet is what trusted control resolvers say about a domain.
@@ -1238,20 +1567,59 @@ type controlSet struct {
 }
 
 // resolveControl asks each control resolver for the domain's A records.
+// resolveControl asks each control resolver for the domain's A and AAAA
+// records (item 11: v3 fetched A only, so a resolver answering only
+// AAAA could never match the control). The controls are queried in
+// parallel (item 18: v3 asked them one by one), one shared dnsClient
+// socket per control for both qtypes.
 func resolveControl(domain string, controls []string, timeout time.Duration) controlSet {
 	var cs controlSet
-	seen := map[string]bool{}
+	type ctrlResult struct {
+		a, aaaa []string
+		ok      bool
+	}
+	results := make([]ctrlResult, len(controls))
+	var wg sync.WaitGroup
+	for i, c := range controls {
+		wg.Add(1)
+		go func(i int, c string) {
+			defer wg.Done()
+			client, err := newDNSClient(c, timeout)
+			if err != nil {
+				return
+			}
+			defer client.close()
+			var r ctrlResult
+			if rep, err := client.query(domain, 1, false); err == nil && rep.rcode == 0 && len(rep.a) > 0 {
+				r.a = rep.a
+				r.ok = true
+			}
+			if rep, err := client.query(domain, 28, false); err == nil && rep.rcode == 0 && len(rep.aaaa) > 0 {
+				r.aaaa = rep.aaaa
+				r.ok = true
+			}
+			results[i] = r
+		}(i, c)
+	}
+	wg.Wait()
+	seenA := map[string]bool{}
+	seenAAAA := map[string]bool{}
 	var perControl [][]string
-	for _, c := range controls {
-		rep, err := queryDNSFull(c, domain, 1, false, timeout)
-		if err != nil || rep.rcode != 0 || len(rep.a) == 0 {
+	for _, r := range results {
+		if !r.ok {
 			continue
 		}
-		perControl = append(perControl, rep.a)
-		for _, ip := range rep.a {
-			if !seen[ip] {
-				seen[ip] = true
+		perControl = append(perControl, append(append([]string{}, r.a...), r.aaaa...))
+		for _, ip := range r.a {
+			if !seenA[ip] {
+				seenA[ip] = true
 				cs.a = append(cs.a, ip)
+			}
+		}
+		for _, ip := range r.aaaa {
+			if !seenAAAA[ip] {
+				seenAAAA[ip] = true
+				cs.aaaa = append(cs.aaaa, ip)
 			}
 		}
 	}
@@ -1310,8 +1678,11 @@ func dnsVerdict(rep dnsReply, replyOK bool, control controlSet, wildcard bool) (
 	if !control.ok || control.disagree {
 		return "open-unverified", true // cannot compare: no usable control
 	}
+	// An answer matches if it equals any control A or AAAA address
+	// (v3 only compared against control A, so AAAA answers never matched).
+	controlIPs := append(append([]string{}, control.a...), control.aaaa...)
 	for _, ip := range append(append([]string{}, rep.a...), rep.aaaa...) {
-		for _, cip := range control.a {
+		for _, cip := range controlIPs {
 			if ip == cip {
 				return "clean", true
 			}
@@ -1334,54 +1705,41 @@ func dialVerdict(err error) string {
 }
 
 // queryDNS asks one resolver for a domain and returns the A-record IPs.
+// queryDNS asks one resolver for a domain and returns the A-record IPs.
+// One retry on timeout (item 8); the query rides a dnsClient socket.
 func queryDNS(resolverIP, domain string, timeout time.Duration) (ips []string, rcode, answers int, err error) {
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(resolverIP, "53"), timeout)
+	c, err := newDNSClient(resolverIP, timeout)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	if _, err := conn.Write(buildDNSQuery(domain)); err != nil {
-		return nil, 0, 0, err
-	}
-	buf := make([]byte, 2048)
-	n, err := conn.Read(buf)
+	defer c.close()
+	rep, err := c.query(domain, 1, false)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	rc, an, list, perr := parseDNSResponse(buf[:n])
-	return list, rc, an, perr
+	return rep.a, rep.rcode, rep.answers, nil
 }
 
 // checkDNS sends a DNS query (UDP, port 53) to ip and waits for an answer.
 // A resolver that answers is "open" — it can resolve names for us.
+// One retry on timeout (item 8) via the shared dnsClient socket.
 func checkDNS(ip, domain string, timeout time.Duration) Result {
 	start := time.Now()
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(ip, "53"), timeout)
+	c, err := newDNSClient(ip, timeout)
 	if err != nil {
 		return Result{IP: ip, Port: 53, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "dns"}
 	}
-	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-
-	if _, err := conn.Write(buildDNSQuery(domain)); err != nil {
-		return Result{IP: ip, Port: 53, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "dns"}
-	}
-	buf := make([]byte, 512)
-	n, err := conn.Read(buf)
+	defer c.close()
+	rep, err := c.query(domain, 1, false)
 	lat := time.Since(start).Milliseconds()
-	if err != nil || n < 12 {
+	if err != nil {
 		return Result{IP: ip, Port: 53, Open: false, LatencyMs: lat, Mode: "dns"}
 	}
-	// Bytes 2-3 = flags; low 4 bits = RCODE (0 = NOERROR, 5 = REFUSED, ...).
-	// Bytes 6-7 = number of answers.
-	rcode := int(buf[3] & 0x0F)
-	answers := int(binary.BigEndian.Uint16(buf[6:8]))
 	// A resolver is really "working" only if it answers with NOERROR
 	// and at least one answer. A REFUSED reply means we reached a DNS
 	// server, but it will not resolve for us — so it is not useful.
-	detail := fmt.Sprintf("rcode=%s answers=%d", dnsRcodeName(rcode), answers)
-	if rcode == 0 && answers > 0 {
+	detail := fmt.Sprintf("rcode=%s answers=%d", dnsRcodeName(rep.rcode), rep.answers)
+	if rep.rcode == 0 && rep.answers > 0 {
 		return Result{IP: ip, Port: 53, Open: true, LatencyMs: lat, Mode: "dns", Detail: detail}
 	}
 	return Result{IP: ip, Port: 53, Open: false, LatencyMs: lat, Mode: "dns", Detail: detail}
@@ -1442,7 +1800,9 @@ func checkSNI(ip, sni string, timeout time.Duration) Result {
 	)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return Result{IP: ip, Port: 443, Open: false, LatencyMs: lat, Mode: "sni", Detail: "sni=" + sni, Verdict: "timeout"}
+		// v3 called every failure "timeout"; a refused port is "closed"
+		// (instant), a real timeout is "timeout" (item 20).
+		return Result{IP: ip, Port: 443, Open: false, LatencyMs: lat, Mode: "sni", Detail: "sni=" + sni, Verdict: dialVerdict(err)}
 	}
 	defer conn.Close()
 	detail := "sni=" + sni
@@ -1500,12 +1860,23 @@ type deepDNSConfig struct {
 func checkDNSDeep(ip string, dc deepDNSConfig, control controlSet) Result {
 	start := time.Now()
 	base := Result{IP: ip, Port: 53, Mode: "dns"}
+	// One UDP socket for the whole deep check (item 19): A + AAAA +
+	// wildcard probe all ride on it instead of opening a socket each.
+	client, err := newDNSClient(ip, dc.timeout)
+	if err != nil {
+		base.LatencyMs = time.Since(start).Milliseconds()
+		base.Verdict = "timeout"
+		base.Detail = "cannot dial UDP/53"
+		return base
+	}
+	defer client.close()
 	var allAnswers []string
 	var dnssec, edns bool
 	var firstReply dnsReply
 	var replyOK bool
 	for _, qt := range dc.qtypes {
-		rep, err := queryDNSFull(ip, dc.domain, qt, true, dc.timeout)
+		// DO-bit first, plain fallback (item 9).
+		rep, err := client.queryEDNS(dc.domain, qt)
 		if err != nil {
 			continue
 		}
@@ -1533,7 +1904,7 @@ func checkDNSDeep(ip string, dc deepDNSConfig, control controlSet) Result {
 	}
 	// Wildcard probe: a random subdomain must NXDOMAIN. Any answer = hijack.
 	wildcard := false
-	wrep, werr := queryDNSFull(ip, randomLabel()+"."+dc.domain, 1, false, dc.timeout)
+	wrep, werr := client.query(randomLabel()+"."+dc.domain, 1, false)
 	if werr == nil && wrep.rcode == 0 && len(wrep.a) > 0 {
 		wildcard = true
 	}
@@ -1629,23 +2000,47 @@ func checkDoT(ip, domain string, qtypes []uint16, control controlSet, timeout ti
 	return base
 }
 
-// dohOneQuery does a single DoH query over a fresh TLS connection
-// (Connection: close — one query per connection).
-func dohOneQuery(ip, domain string, qtype uint16, timeout time.Duration) (dnsReply, error) {
-	cfg := &tls.Config{ServerName: "dns.google", InsecureSkipVerify: true}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", net.JoinHostPort(ip, "443"), cfg)
-	if err != nil {
-		return dnsReply{}, err
+// dohHostForIP returns the DoH hostname for a resolver IP — the name
+// its DoH endpoint expects as SNI and Host. v3 hardcoded "dns.google"
+// for every resolver: it happens to work for Google, Cloudflare and
+// Quad9, but it is wrong in principle (and some frontends reject a
+// mismatched Host). Unknown IPs fall back to dns.google.
+func dohHostForIP(ip string) string {
+	switch ip {
+	case "8.8.8.8", "8.8.4.4":
+		return "dns.google"
+	case "1.1.1.1", "1.0.0.1":
+		return "cloudflare-dns.com"
+	case "9.9.9.9", "149.112.112.112":
+		return "dns.quad9.net"
+	default:
+		return "dns.google"
 	}
-	defer conn.Close()
+}
+
+// dohPort is the TCP port DoH dials (443 in production). Tests override
+// it to point at a local mock DoH server.
+var dohPort = "443"
+
+// dohDial opens one TLS connection to ip:dohPort for DoH with the given host.
+func dohDial(ip, host string, timeout time.Duration) (*tls.Conn, error) {
+	cfg := &tls.Config{ServerName: host, InsecureSkipVerify: true}
+	return tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", net.JoinHostPort(ip, dohPort), cfg)
+}
+
+// dohQuery sends one DoH GET (/dns-query?dns=<base64url>) over an open
+// TLS connection and parses the DNS message in the reply. The caller
+// owns the connection and may reuse it for the next qtype (HTTP/1.1
+// keep-alive); readHTTPBody reads exactly one response, so the next
+// query starts cleanly on the same connection.
+func dohQuery(conn net.Conn, host, domain string, qtype uint16, timeout time.Duration) (dnsReply, error) {
 	conn.SetDeadline(time.Now().Add(timeout))
 	q := buildDNSQueryType(domain, qtype, true)
 	enc := base64.RawURLEncoding.EncodeToString(q)
 	req := "GET /dns-query?dns=" + enc + " HTTP/1.1\r\n" +
-		"Host: dns.google\r\n" +
+		"Host: " + host + "\r\n" +
 		"Accept: application/dns-message\r\n" +
-		"User-Agent: outage-scanner\r\n" +
-		"Connection: close\r\n\r\n"
+		"User-Agent: outage-scanner\r\n\r\n"
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return dnsReply{}, err
 	}
@@ -1659,35 +2054,96 @@ func dohOneQuery(ip, domain string, qtype uint16, timeout time.Duration) (dnsRep
 	return parseDNSResponseFull(body)
 }
 
-// checkDoH tests DNS-over-HTTPS on ip:443: GET /dns-query?dns=<base64url>
-// with Accept: application/dns-message. A real DNS answer must come back.
-func checkDoH(ip, domain string, qtypes []uint16, control controlSet, timeout time.Duration) Result {
-	start := time.Now()
-	base := Result{IP: ip, Port: 443, Mode: "doh"}
-	var firstReply dnsReply
-	var allAnswers []string
-	var replyOK bool
+// qtypeReply pairs one DoH reply with the qtype that produced it
+// (a session may return fewer replies than qtypes if some failed).
+type qtypeReply struct {
+	qtype uint16
+	rep   dnsReply
+}
+
+// dohSession runs all qtypes for one resolver over a single TLS
+// connection (item 15: v3 opened a fresh TLS handshake per qtype).
+// If the server closed the connection between queries (a network error,
+// not an HTTP error), it re-dials once and retries that query.
+// Returns the replies in qtype order plus the first error (nil if at
+// least one query succeeded — callers use the replies they got).
+func dohSession(ip, host, domain string, qtypes []uint16, timeout time.Duration) ([]qtypeReply, error) {
+	conn, err := dohDial(ip, host, timeout)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	var reps []qtypeReply
 	var firstErr error
 	for _, qt := range qtypes {
-		rep, err := dohOneQuery(ip, domain, qt, timeout)
+		rep, err := dohQuery(conn, host, domain, qt, timeout)
+		if err != nil && !strings.Contains(err.Error(), "DoH HTTP status") {
+			// Network error mid-session: the server may have closed
+			// the connection. Re-dial once and retry this query.
+			conn.Close()
+			if conn2, err2 := dohDial(ip, host, timeout); err2 == nil {
+				conn = conn2
+				rep, err = dohQuery(conn, host, domain, qt, timeout)
+			}
+		}
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
 			continue
 		}
-		replyOK = true
-		if qt == 1 {
-			firstReply = rep
+		reps = append(reps, qtypeReply{qtype: qt, rep: rep})
+	}
+	if len(reps) == 0 {
+		return nil, firstErr
+	}
+	return reps, nil
+}
+
+// checkDoH tests DNS-over-HTTPS on ip:443: GET /dns-query?dns=<base64url>
+// with Accept: application/dns-message. A real DNS answer must come back.
+// It tries the resolver's own DoH hostname first; if that yields no
+// answer at all (e.g. Quad9's dns.quad9.net rejects HTTP/1.1 GET with
+// 505), it falls back to dns.google, which the public DoH frontends
+// accept. The real error is kept in the Detail so a failure is
+// diagnosable instead of just "closed".
+func checkDoH(ip, domain string, qtypes []uint16, control controlSet, timeout time.Duration) Result {
+	return checkDoHHost(ip, dohHostForIP(ip), domain, qtypes, control, timeout)
+}
+
+// checkDoHHost is checkDoH with an explicit first hostname (tests use it
+// to exercise the fallback without dialling a real resolver IP).
+func checkDoHHost(ip, host, domain string, qtypes []uint16, control controlSet, timeout time.Duration) Result {
+	start := time.Now()
+	base := Result{IP: ip, Port: 443, Mode: "doh"}
+	reps, err := dohSession(ip, host, domain, qtypes, timeout)
+	if len(reps) == 0 && host != "dns.google" {
+		if reps2, err2 := dohSession(ip, "dns.google", domain, qtypes, timeout); len(reps2) > 0 {
+			reps, err = reps2, nil
+			host = "dns.google (fallback)"
+		} else if err == nil {
+			err = err2
 		}
-		allAnswers = append(allAnswers, rep.a...)
-		allAnswers = append(allAnswers, rep.aaaa...)
+	}
+	var firstReply dnsReply
+	var allAnswers []string
+	var replyOK bool
+	for _, qr := range reps {
+		replyOK = true
+		if qr.qtype == 1 {
+			firstReply = qr.rep
+		}
+		allAnswers = append(allAnswers, qr.rep.a...)
+		allAnswers = append(allAnswers, qr.rep.aaaa...)
 	}
 	base.LatencyMs = time.Since(start).Milliseconds()
 	base.Answers = dedupStrings(allAnswers)
 	if !replyOK {
-		base.Verdict = dialVerdict(firstErr) // refused = "closed", not "timeout"
+		base.Verdict = dialVerdict(err) // refused = "closed", not "timeout"
 		base.Detail = "no DoH answer on 443"
+		if err != nil {
+			base.Detail += ": " + err.Error()
+		}
 		return base
 	}
 	verdict, open := dnsVerdict(firstReply, true, control, false)
@@ -1697,7 +2153,7 @@ func checkDoH(ip, domain string, qtypes []uint16, control controlSet, timeout ti
 	}
 	base.Open = open
 	base.Verdict = verdict
-	base.Detail = fmt.Sprintf("domain=%s answers=%d verdict=%s", domain, len(allAnswers), verdict)
+	base.Detail = fmt.Sprintf("domain=%s answers=%d verdict=%s host=%s", domain, len(allAnswers), verdict, host)
 	return base
 }
 
@@ -1710,7 +2166,13 @@ func readHTTPBody(conn net.Conn) ([]byte, int, error) {
 		return nil, 0, err
 	}
 	var status int
-	fmt.Sscanf(statusLine, "HTTP/%*s %d", &status)
+	// Status line is "HTTP/1.1 200 OK". (Do NOT use fmt.Sscanf with
+	// "%*s" here: Go's Scanf has no assignment suppression, so it
+	// errors and leaves status 0 — which made every DoH query fail
+	// with "DoH HTTP status 0" in v3, for every resolver.)
+	if fields := strings.Fields(statusLine); len(fields) >= 2 {
+		status, _ = strconv.Atoi(fields[1])
+	}
 	length := -1
 	chunked := false
 	for {
@@ -1777,12 +2239,9 @@ func quicVarint(n int) []byte {
 	}
 }
 
-// buildQUICInitial builds a minimal QUIC v1 Initial packet (RFC 9000) for
-// the given SNI, padded to 1200 bytes (the minimum client Initial size).
-// It is a REACHABILITY probe, not a handshake: any UDP reply proves a
-// QUIC stack is listening on 443/UDP. The CRYPTO frame carries a real
-// minimal TLS 1.3 ClientHello (SNI + ALPN h3 + x25519 key share).
-func buildQUICInitial(sni string) []byte {
+// buildQUICClientHello builds a minimal TLS 1.3 ClientHello for the
+// QUIC CRYPTO frame: SNI + ALPN h3 + x25519 key share.
+func buildQUICClientHello(sni string) []byte {
 	// --- minimal TLS 1.3 ClientHello ---
 	var rnd [32]byte
 	rand.Read(rnd[:])
@@ -1837,6 +2296,118 @@ func buildQUICInitial(sni string) []byte {
 	hello[1] = byte((len(hello) - 4) >> 16)
 	hello[2] = byte((len(hello) - 4) >> 8)
 	hello[3] = byte(len(hello) - 4)
+	return hello
+}
+
+// ---------------------------------------------------------------------------
+// QUIC v1 Initial packet protection (RFC 9000 §5.2, §5.3, §5.4).
+// v3 sent the Initial UNENCRYPTED, which real servers drop silently — so
+// the probe always reported no-response. v4 encrypts it properly with
+// HKDF-SHA256 + AES-128-GCM + header protection, stdlib only.
+// ---------------------------------------------------------------------------
+
+// quicInitialSalt is the fixed RFC 9000 §5.2 salt for QUIC version 1.
+var quicInitialSalt = []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a, 0x1e, 0x88}
+
+// hkdfExtract is HKDF-Extract (RFC 5869): PRK = HMAC(salt, IKM).
+func hkdfExtract(salt, ikm []byte) []byte {
+	if salt == nil {
+		salt = make([]byte, 32)
+	}
+	h := hmac.New(sha256.New, salt)
+	h.Write(ikm)
+	return h.Sum(nil)
+}
+
+// hkdfExpand is HKDF-Expand (RFC 5869).
+func hkdfExpand(prk, info []byte, length int) []byte {
+	var out, t []byte
+	for i := byte(1); len(out) < length; i++ {
+		h := hmac.New(sha256.New, prk)
+		h.Write(t)
+		h.Write(info)
+		h.Write([]byte{i})
+		t = h.Sum(nil)
+		out = append(out, t...)
+	}
+	return out[:length]
+}
+
+// hkdfExpandLabel is HKDF-Expand-Label (RFC 8446 §7.1): the label is
+// prefixed with "tls13 " and length-prefixed with the context.
+func hkdfExpandLabel(secret []byte, label string, context []byte, length int) []byte {
+	full := "tls13 " + label
+	var info []byte
+	info = append(info, byte(length>>8), byte(length))
+	info = append(info, byte(len(full)))
+	info = append(info, full...)
+	info = append(info, byte(len(context)))
+	info = append(info, context...)
+	return hkdfExpand(secret, info, length)
+}
+
+// quicKeys holds one direction's Initial packet keys.
+type quicKeys struct {
+	key []byte // AES-128-GCM key
+	iv  []byte // 12-byte nonce base
+	hp  []byte // header protection key
+}
+
+// quicDirectionKeys derives the Initial keys for one direction
+// ("client in" or "server in") from the initial secret.
+func quicDirectionKeys(initialSecret []byte, label string) quicKeys {
+	secret := hkdfExpandLabel(initialSecret, label, nil, 32)
+	return quicKeys{
+		key: hkdfExpandLabel(secret, "quic key", nil, 16),
+		iv:  hkdfExpandLabel(secret, "quic iv", nil, 12),
+		hp:  hkdfExpandLabel(secret, "quic hp", nil, 16),
+	}
+}
+
+// quicInitialSecret derives the initial secret from the destination
+// connection ID (RFC 9000 §5.2).
+func quicInitialSecret(dcid []byte) []byte {
+	return hkdfExtract(quicInitialSalt, dcid)
+}
+
+// quicReadVarint reads one QUIC variable-length integer (RFC 9000 §16).
+// Returns the value and how many bytes it used (0 = invalid).
+func quicReadVarint(b []byte) (int, int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	switch b[0] >> 6 {
+	case 0:
+		return int(b[0] & 0x3F), 1
+	case 1:
+		if len(b) < 2 {
+			return 0, 0
+		}
+		return int(binary.BigEndian.Uint16(b[:2]) & 0x3FFF), 2
+	case 2:
+		if len(b) < 4 {
+			return 0, 0
+		}
+		return int(binary.BigEndian.Uint32(b[:4]) & 0x3FFFFFFF), 4
+	default:
+		if len(b) < 8 {
+			return 0, 0
+		}
+		v := binary.BigEndian.Uint64(b[:8]) & 0x3FFFFFFFFFFFFFFF
+		if v > 1<<62-1 {
+			return 0, 0
+		}
+		return int(v), 8
+	}
+}
+
+// buildQUICInitial builds a real RFC 9000 QUIC v1 Initial packet for the
+// given SNI: a minimal TLS 1.3 ClientHello in a CRYPTO frame, AEAD-
+// encrypted with the client initial keys, header-protected, padded to
+// 1200 bytes. Returns the datagram and the DCID (the server derives its
+// reply keys from that DCID, so the caller needs it to verify the reply).
+func buildQUICInitial(sni string) ([]byte, []byte) {
+	hello := buildQUICClientHello(sni)
 
 	// CRYPTO frame: type 0x06, offset varint, length varint, data.
 	var payload []byte
@@ -1845,31 +2416,189 @@ func buildQUICInitial(sni string) []byte {
 	payload = append(payload, quicVarint(len(hello))...)
 	payload = append(payload, hello...)
 
-	// --- Initial packet ---
 	var dcid [8]byte
 	rand.Read(dcid[:])
-	var pkt []byte
-	pkt = append(pkt, 0xC0) // long header + Initial
-	pkt = append(pkt, 0x00, 0x00, 0x00, 0x01)
-	pkt = append(pkt, 0x08)
-	pkt = append(pkt, dcid[:]...)
-	pkt = append(pkt, 0x00)                          // SCID length 0
-	pkt = append(pkt, 0x00)                          // token length 0
-	pkt = append(pkt, quicVarint(len(payload)+1)...) // length: payload + 1-byte packet number
-	pkt = append(pkt, 0x00)                          // packet number
-	pkt = append(pkt, payload...)
-	// Pad to 1200 bytes (PADDING frames are 0x00).
-	for len(pkt) < 1200 {
-		pkt = append(pkt, 0x00)
+	keys := quicDirectionKeys(quicInitialSecret(dcid[:]), "client in")
+
+	// Plaintext target: a 1200-byte datagram. Header before the Length
+	// field is 16 bytes; the Length varint is 2 bytes at this size;
+	// the packet number is 1 byte; the AEAD tag is 16 bytes.
+	const total = 1200
+	const pnLen = 1
+	plainLen := total - 16 - 2 - pnLen - 16
+	if len(payload) < plainLen {
+		payload = append(payload, make([]byte, plainLen-len(payload))...) // PADDING
 	}
-	return pkt
+	// Length = packet number + encrypted payload (plaintext + tag).
+	lengthVal := pnLen + len(payload) + 16
+
+	// Header (AAD = this header, before header protection).
+	var hdr []byte
+	hdr = append(hdr, 0xC0) // long header + Initial, pn length 1
+	hdr = append(hdr, 0x00, 0x00, 0x00, 0x01)
+	hdr = append(hdr, 0x08)
+	hdr = append(hdr, dcid[:]...)
+	hdr = append(hdr, 0x00) // SCID length 0
+	hdr = append(hdr, 0x00) // token length 0
+	hdr = append(hdr, quicVarint(lengthVal)...)
+	hdr = append(hdr, 0x00) // packet number 0
+	aad := append([]byte(nil), hdr...)
+
+	// AEAD encrypt (nonce = IV, packet number is 0).
+	block, err := aes.NewCipher(keys.key)
+	if err != nil {
+		return nil, nil
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, nil
+	}
+	var nonce [12]byte
+	copy(nonce[:], keys.iv)
+	sealed := gcm.Seal(nil, nonce[:], payload, aad)
+
+	// Header protection: mask = AES-ECB(hp, first 16 bytes of ciphertext).
+	hpBlock, err := aes.NewCipher(keys.hp)
+	if err != nil {
+		return nil, nil
+	}
+	mask := make([]byte, 16)
+	hpBlock.Encrypt(mask, sealed[:16])
+	hdr[0] ^= mask[0] & 0x0F
+	hdr[len(hdr)-1] ^= mask[1] // packet number byte
+
+	pkt := append(append([]byte(nil), hdr...), sealed...)
+	return pkt, dcid[:]
 }
 
-// checkQUIC sends a QUIC Initial to ip:443/UDP and waits for any reply.
-// Any UDP response means a QUIC stack is listening; silence means not.
+// quicDecryptInitial tries to decrypt a QUIC Initial packet with the
+// given direction's keys. Returns the plaintext payload and true if the
+// packet is a genuine Initial (header protection removed, AEAD valid).
+func quicDecryptInitial(pkt []byte, keys quicKeys) ([]byte, bool) {
+	if len(pkt) < 20 || pkt[0]&0xF0 != 0xC0 {
+		return nil, false
+	}
+	if binary.BigEndian.Uint32(pkt[1:5]) != 1 {
+		return nil, false // not QUIC v1
+	}
+	// Walk the header to the packet number.
+	off := 5
+	if off >= len(pkt) {
+		return nil, false
+	}
+	dcidLen := int(pkt[off])
+	off++
+	off += dcidLen
+	if off >= len(pkt) {
+		return nil, false
+	}
+	scidLen := int(pkt[off])
+	off++
+	off += scidLen
+	if off >= len(pkt) {
+		return nil, false
+	}
+	tokLen, n := quicReadVarint(pkt[off:])
+	if n == 0 {
+		return nil, false
+	}
+	off += n + tokLen
+	if _, n := quicReadVarint(pkt[off:]); n == 0 {
+		return nil, false
+	} else {
+		off += n
+	}
+	pnOff := off
+	hpBlock, err := aes.NewCipher(keys.hp)
+	if err != nil {
+		return nil, false
+	}
+	// The packet-number length is hidden by header protection, so try
+	// each length: unmask the first byte and check its low 2 bits.
+	for pnLen := 1; pnLen <= 4; pnLen++ {
+		if pnOff+pnLen+16 > len(pkt) {
+			continue
+		}
+		mask := make([]byte, 16)
+		hpBlock.Encrypt(mask, pkt[pnOff+pnLen:pnOff+pnLen+16])
+		first := pkt[0] ^ (mask[0] & 0x0F)
+		if int(first&0x03)+1 != pnLen {
+			continue
+		}
+		pn := make([]byte, pnLen)
+		for i := 0; i < pnLen; i++ {
+			pn[i] = pkt[pnOff+i] ^ mask[1+i]
+		}
+		// AAD = header with protection removed.
+		aad := append([]byte(nil), pkt[:pnOff]...)
+		aad[0] = first
+		aad = append(aad, pn...)
+		var nonce [12]byte
+		copy(nonce[:], keys.iv)
+		for i := 0; i < pnLen; i++ {
+			nonce[12-pnLen+i] ^= pn[i]
+		}
+		block, err := aes.NewCipher(keys.key)
+		if err != nil {
+			return nil, false
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return nil, false
+		}
+		plain, err := gcm.Open(nil, nonce[:], pkt[pnOff+pnLen:], aad)
+		if err == nil {
+			return plain, true
+		}
+		return nil, false // length matched but AEAD failed: not a valid Initial
+	}
+	return nil, false
+}
+
+// decryptQUICServerInitial reports whether pkt is a genuine server
+// Initial (decrypts with the server initial keys derived from our DCID).
+func decryptQUICServerInitial(pkt []byte, serverKeys quicKeys) bool {
+	_, ok := quicDecryptInitial(pkt, serverKeys)
+	return ok
+}
+
+// quicReplyKind classifies one UDP reply to our Initial:
+// "verified" (a server Initial that decrypts), "version-negotiation"
+// (the server wants another version — still a live QUIC stack),
+// "quic" (a long-header QUIC v1 packet we could not decrypt, e.g. a
+// Retry), or "" (not QUIC at all).
+func quicReplyKind(pkt []byte, serverKeys quicKeys) string {
+	if len(pkt) < 5 || pkt[0]&0x80 == 0 {
+		return "" // not a QUIC long-header packet
+	}
+	version := binary.BigEndian.Uint32(pkt[1:5])
+	if version == 0 {
+		return "version-negotiation"
+	}
+	if version != 1 {
+		return ""
+	}
+	if decryptQUICServerInitial(pkt, serverKeys) {
+		return "verified"
+	}
+	return "quic"
+}
+
+// checkQUIC sends a real RFC 9000 QUIC Initial to ip:443/UDP and waits
+// for a reply. A server Initial that decrypts with the server initial
+// keys is a verified QUIC stack; a Version Negotiation or any other
+// long-header QUIC packet also counts. One retry on timeout (UDP loss).
 func checkQUIC(ip, sni string, timeout time.Duration) Result {
 	start := time.Now()
 	base := Result{IP: ip, Port: 443, Mode: "quic"}
+	pkt, dcid := buildQUICInitial(sni)
+	if pkt == nil {
+		base.LatencyMs = time.Since(start).Milliseconds()
+		base.Verdict = "no-response"
+		base.Detail = "cannot build QUIC Initial"
+		return base
+	}
+	serverKeys := quicDirectionKeys(quicInitialSecret(dcid), "server in")
 	conn, err := net.DialTimeout("udp", net.JoinHostPort(ip, "443"), timeout)
 	if err != nil {
 		base.LatencyMs = time.Since(start).Milliseconds()
@@ -1878,32 +2607,49 @@ func checkQUIC(ip, sni string, timeout time.Duration) Result {
 		return base
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(timeout))
-	if _, err := conn.Write(buildQUICInitial(sni)); err != nil {
-		base.LatencyMs = time.Since(start).Milliseconds()
-		base.Verdict = "no-response"
-		base.Detail = "cannot send QUIC Initial"
-		return base
-	}
 	buf := make([]byte, 2048)
-	n, err := conn.Read(buf)
-	base.LatencyMs = time.Since(start).Milliseconds()
-	if err != nil {
-		base.Verdict = "no-response"
-		base.Detail = "no UDP reply to QUIC Initial"
+	for attempt := 0; attempt < 2; attempt++ {
+		conn.SetDeadline(time.Now().Add(timeout))
+		if _, err := conn.Write(pkt); err != nil {
+			break
+		}
+		n, err := conn.Read(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && attempt == 0 {
+				continue // one retry: the Initial (or the reply) may be lost
+			}
+			break
+		}
+		base.LatencyMs = time.Since(start).Milliseconds()
+		switch kind := quicReplyKind(buf[:n], serverKeys); kind {
+		case "verified":
+			base.Open = true
+			base.Verdict = "quic-response"
+			base.Detail = fmt.Sprintf("quic Initial verified (%d bytes)", n)
+		case "version-negotiation":
+			base.Open = true
+			base.Verdict = "quic-response"
+			base.Detail = "quic version negotiation"
+		case "quic":
+			base.Open = true
+			base.Verdict = "quic-response"
+			base.Detail = fmt.Sprintf("quic reply %d bytes", n)
+		default:
+			base.Verdict = "no-response"
+			base.Detail = fmt.Sprintf("udp reply %d bytes, not QUIC", n)
+		}
 		return base
 	}
-	base.Open = true
-	base.Verdict = "quic-response"
-	base.Detail = fmt.Sprintf("quic reply %d bytes", n)
+	base.LatencyMs = time.Since(start).Milliseconds()
+	base.Verdict = "no-response"
+	base.Detail = "no UDP reply to QUIC Initial"
 	return base
 }
 
-// checkSite tests one domain: resolve it (system DNS + 8.8.8.8), then
-// TCP-connect to each resolved IP on 443 and do a TLS handshake with
-// the domain as SNI. Returns one Result per resolved IP (or one DOWN
-// result if nothing resolves).
-func checkSite(domain string, timeout time.Duration) []Result {
+// resolveSiteIPs resolves a domain the way site mode does (system DNS
+// + 8.8.8.8) and returns ip -> source. Empty map = nothing resolved.
+func resolveSiteIPs(domain string, timeout time.Duration) map[string]string {
 	ips := map[string]string{} // ip -> where it came from
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -1919,31 +2665,81 @@ func checkSite(domain string, timeout time.Duration) []Result {
 			}
 		}
 	}
+	return ips
+}
+
+// checkSite tests one domain: resolve it (system DNS + 8.8.8.8), then
+// TCP-connect to each resolved IP on 443 and do a TLS handshake with
+// the domain as SNI. Returns one Result per resolved IP (or one DOWN
+// result if nothing resolves).
+// checkSite tests one domain: resolve it (system DNS + 8.8.8.8), then
+// connect to each resolved IP on 443 and do a TLS handshake with the
+// domain as SNI, then a real HTTP GET (item 10: v3 stopped at the
+// handshake, which does not prove the page loads). One TCP dial per IP
+// (item 16: v3 dialled twice — plain TCP, then a fresh TLS dial).
+// Returns one Result per resolved IP (or one DOWN result if nothing resolves).
+func checkSite(domain string, timeout time.Duration) []Result {
+	ips := resolveSiteIPs(domain, timeout)
 	if len(ips) == 0 {
 		return []Result{{IP: domain, Port: 443, Open: false, LatencyMs: 0, Mode: "site", Detail: "no DNS answer (system + 8.8.8.8)"}}
 	}
 	var out []Result
 	for ip, via := range ips {
 		start := time.Now()
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), timeout)
+		detail := "domain=" + domain + " via=" + via
+		rawConn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "443"), timeout)
 		if err != nil {
-			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "site", Detail: "domain=" + domain + " via=" + via})
+			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "site", Detail: detail})
 			continue
 		}
-		conn.Close()
-		cfg := &tls.Config{ServerName: domain, InsecureSkipVerify: true}
-		tconn, err := tls.DialWithDialer(&net.Dialer{Timeout: timeout}, "tcp", net.JoinHostPort(ip, "443"), cfg)
-		lat := time.Since(start).Milliseconds()
-		detail := "domain=" + domain + " via=" + via
-		if err != nil {
-			detail += " tls-failed"
-		} else {
-			if certs := tconn.ConnectionState().PeerCertificates; len(certs) > 0 {
-				detail += " cert=" + certs[0].Subject.CommonName
-			}
-			tconn.Close()
+		rawConn.SetDeadline(time.Now().Add(timeout))
+		tconn := tls.Client(rawConn, &tls.Config{ServerName: domain, InsecureSkipVerify: true})
+		if err := tconn.Handshake(); err != nil {
+			rawConn.Close()
+			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: time.Since(start).Milliseconds(), Mode: "site", Detail: detail + " tls-failed"})
+			continue
 		}
-		out = append(out, Result{IP: ip, Port: 443, Open: true, LatencyMs: lat, Mode: "site", Detail: detail})
+		if certs := tconn.ConnectionState().PeerCertificates; len(certs) > 0 {
+			detail += " cert=" + certs[0].Subject.CommonName
+		}
+		// Real HTTP GET: ask for / and read the status line. Any HTTP
+		// response proves the page loads; no response means it does not.
+		httpStatus := ""
+		req := "GET / HTTP/1.1\r\nHost: " + domain + "\r\nUser-Agent: outage-scanner\r\nConnection: close\r\n\r\n"
+		if _, err := tconn.Write([]byte(req)); err == nil {
+			if line, err := bufio.NewReader(tconn).ReadString('\n'); err == nil {
+				if fields := strings.Fields(line); len(fields) >= 2 {
+					httpStatus = fields[1]
+				}
+			}
+		}
+		lat := time.Since(start).Milliseconds()
+		tconn.Close()
+		if httpStatus != "" {
+			detail += " http=" + httpStatus
+			out = append(out, Result{IP: ip, Port: 443, Open: true, LatencyMs: lat, Mode: "site", Detail: detail})
+		} else {
+			out = append(out, Result{IP: ip, Port: 443, Open: false, LatencyMs: lat, Mode: "site", Detail: detail + " http-failed"})
+		}
+	}
+	return out
+}
+
+// checkSiteQUIC is the QUIC twin of checkSite (used by -sites with
+// -quic): resolve the domain, then send a real QUIC Initial to each
+// resolved IP on 443/UDP with the domain as SNI. v3 ignored -quic in
+// site mode and silently ran the TCP+TLS check instead.
+func checkSiteQUIC(domain string, timeout time.Duration) []Result {
+	ips := resolveSiteIPs(domain, timeout)
+	if len(ips) == 0 {
+		return []Result{{IP: domain, Port: 443, Open: false, LatencyMs: 0, Mode: "site-quic", Detail: "no DNS answer (system + 8.8.8.8)"}}
+	}
+	var out []Result
+	for ip, via := range ips {
+		r := checkQUIC(ip, domain, timeout)
+		r.Mode = "site-quic"
+		r.Detail = "domain=" + domain + " via=" + via + " " + r.Detail
+		out = append(out, r)
 	}
 	return out
 }
@@ -2032,7 +2828,7 @@ func checkSubdomain(host string, timeout time.Duration) []Result {
 }
 
 // runSubdomainScan tests every candidate host for a base domain.
-func runSubdomainScan(base string, prefixes []string, cfg scanConfig) ([]Result, int) {
+func runSubdomainScan(base string, prefixes []string, cfg scanConfig) ([]Result, []Result, int) {
 	hosts := subdomainCandidates(base, prefixes)
 	jobsCh := make(chan string)
 	resultsCh := make(chan []Result)
@@ -2053,8 +2849,14 @@ func runSubdomainScan(base string, prefixes []string, cfg scanConfig) ([]Result,
 			}
 		}()
 	}
+	// The sender is the rate limiter: one host per tick, if -rate is set.
+	tick, stopTick := rateTicker(cfg)
 	go func() {
+		defer stopTick()
 		for _, h := range hosts {
+			if tick != nil {
+				<-tick
+			}
 			jobsCh <- h
 		}
 		close(jobsCh)
@@ -2063,18 +2865,19 @@ func runSubdomainScan(base string, prefixes []string, cfg scanConfig) ([]Result,
 		wg.Wait()
 		close(resultsCh)
 	}()
-	var open []Result
+	var open, all []Result
 	total := 0
 	for res := range resultsCh {
 		for _, r := range res {
 			total++
+			all = append(all, r)
 			if r.Open {
 				open = append(open, r)
 				fmt.Printf("OPEN  %s:%d  %dms  [%s] %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, r.Detail)
 			}
 		}
 	}
-	return open, total
+	return open, all, total
 }
 
 // runReverse resolves every domain (control + system DNS) and groups the
@@ -2083,7 +2886,12 @@ func runSubdomainScan(base string, prefixes []string, cfg scanConfig) ([]Result,
 func runReverse(domains []string, cfg scanConfig) {
 	byIP := map[string][]string{}
 	byIPVia := map[string]string{}
+	tick, stopTick := rateTicker(cfg)
+	defer stopTick()
 	for _, d := range domains {
+		if tick != nil {
+			<-tick
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), cfg.timeout)
 		if sysIPs, err := net.DefaultResolver.LookupIP(ctx, "ip4", d); err == nil {
 			for _, ip := range sysIPs {
@@ -2376,9 +3184,10 @@ func (m *menuState) menuQuickCheck(cfg scanConfig) {
 		return
 	}
 	fmt.Printf("Testing %d sites...\n", len(domains))
-	open, total := runSiteScan(domains, cfg)
+	open, siteAll, total := runSiteScan(domains, cfg, checkSite)
 	fmt.Printf("Sites: %d checks, %d open.\n", total, len(open))
 	all := append([]Result{}, open...)
+	allVerdicts := append([]Result{}, siteAll...)
 	resTotal := 0
 
 	resFile := dataPath(m.dataDir, "resolvers.txt")
@@ -2399,12 +3208,13 @@ func (m *menuState) menuQuickCheck(cfg scanConfig) {
 		for _, ip := range ips[:n] {
 			jobs = append(jobs, job{ip: ip, port: 53, domain: domain})
 		}
-		o2, t2 := runJobs(jobs, cfg, dnsChecker(cfg.timeout))
+		o2, a2, t2 := runJobs(jobs, cfg, dnsChecker(cfg.timeout))
 		fmt.Printf("Resolvers: %d checks, %d open.\n", t2, len(o2))
 		all = append(all, o2...)
+		allVerdicts = append(allVerdicts, a2...)
 		resTotal = t2
 	}
-	finish(all, total+resTotal, cfg)
+	finish(all, allVerdicts, total+resTotal, cfg)
 }
 
 // menuResolverSweep: the whole resolvers file, deep hijack check, rate limit.
@@ -2445,7 +3255,7 @@ func (m *menuState) menuResolverSweep(cfg scanConfig) {
 	open, all := runJobsCollect(jobs, cfg2, dnsDeepChecker(dc, control))
 	printVerdicts(all)
 	printFastest(open, 10)
-	finish(open, len(jobs), cfg2)
+	finish(open, all, len(jobs), cfg2)
 }
 
 // menuSNIScan: pick an SNI (or several) and target IPs.
@@ -2506,8 +3316,8 @@ func (m *menuState) menuSNIScan(cfg scanConfig) {
 		}
 	}
 	fmt.Printf("SNI=%v targets=%d\n", snis, len(ips))
-	open, total := runJobs(jobs, cfg, sniChecker(cfg.timeout))
-	finish(open, total, cfg)
+	open, all, total := runJobs(jobs, cfg, sniChecker(cfg.timeout))
+	finish(open, all, total, cfg)
 }
 
 // menuRangesScan: sampled TCP scan of the Iran ranges file.
@@ -2543,8 +3353,8 @@ func (m *menuState) menuRangesScan(cfg scanConfig) {
 		}
 	}
 	fmt.Printf("Sampled %d IPs x %d ports = %d checks.\n", len(ips), len(ports), len(jobs))
-	open, total := runJobs(jobs, cfg, tcpChecker(cfg.timeout))
-	finish(open, total, cfg)
+	open, all, total := runJobs(jobs, cfg, tcpChecker(cfg.timeout))
+	finish(open, all, total, cfg)
 }
 
 // menuFullSweep runs quick check + resolver sweep + SNI + ranges sample.
@@ -2556,13 +3366,14 @@ func (m *menuState) menuFullSweep(cfg scanConfig) {
 	if !m.confirm("Start the full sweep?") {
 		return
 	}
-	var all []Result
+	var all, allVerdicts []Result
 	total := 0
 
 	// 1. Sites.
 	if domains, err := loadDomains(dataPath(m.dataDir, "sites.txt")); err == nil {
-		o, t := runSiteScan(domains, cfg)
+		o, a, t := runSiteScan(domains, cfg, checkSite)
 		all = append(all, o...)
+		allVerdicts = append(allVerdicts, a...)
 		total += t
 	}
 	// 2. Resolvers (rate-limited).
@@ -2573,8 +3384,9 @@ func (m *menuState) menuFullSweep(cfg scanConfig) {
 		for _, ip := range ips {
 			jobs = append(jobs, job{ip: ip, port: 53, domain: "google.com"})
 		}
-		o, t := runJobs(jobs, cfg2, dnsChecker(cfg2.timeout))
+		o, a, t := runJobs(jobs, cfg2, dnsChecker(cfg2.timeout))
 		all = append(all, o...)
+		allVerdicts = append(allVerdicts, a...)
 		total += t
 	}
 	// 3. SNI on a few well-known IPs.
@@ -2585,8 +3397,9 @@ func (m *menuState) menuFullSweep(cfg scanConfig) {
 			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
 		}
 	}
-	o, t := runJobs(jobs, cfg, sniChecker(cfg.timeout))
+	o, a, t := runJobs(jobs, cfg, sniChecker(cfg.timeout))
 	all = append(all, o...)
+	allVerdicts = append(allVerdicts, a...)
 	total += t
 	// 4. Ranges sample.
 	if ips, err := sampleRanges(dataPath(m.dataDir, "iran-ranges.txt"), 1000, false); err == nil {
@@ -2596,11 +3409,12 @@ func (m *menuState) menuFullSweep(cfg scanConfig) {
 				jobs2 = append(jobs2, job{ip: ip, port: p})
 			}
 		}
-		o, t := runJobs(jobs2, cfg, tcpChecker(cfg.timeout))
+		o, a, t := runJobs(jobs2, cfg, tcpChecker(cfg.timeout))
 		all = append(all, o...)
+		allVerdicts = append(allVerdicts, a...)
 		total += t
 	}
-	finish(all, total, cfg)
+	finish(all, allVerdicts, total, cfg)
 }
 
 // menuCustomCIDR: one CIDR, any mode.
@@ -2654,8 +3468,8 @@ func (m *menuState) menuCustomCIDR(cfg scanConfig) {
 		}
 		check = sniChecker(cfg.timeout)
 	}
-	open, total := runJobs(jobs, cfg, check)
-	finish(open, total, cfg)
+	open, all, total := runJobs(jobs, cfg, check)
+	finish(open, all, total, cfg)
 }
 
 // menuSubdomains: find SNI bug-host candidates for one base domain.
@@ -2672,9 +3486,9 @@ func (m *menuState) menuSubdomains(cfg scanConfig) {
 		return
 	}
 	fmt.Printf("Testing %d prefixes on %s...\n", len(prefixes), base)
-	open, total := runSubdomainScan(base, prefixes, cfg)
+	open, all, total := runSubdomainScan(base, prefixes, cfg)
 	fmt.Printf("Candidates checked: %d, open: %d.\n", total, len(open))
-	finish(open, total, cfg)
+	finish(open, all, total, cfg)
 }
 
 // menuReverse: group the sites file by resolved IP.
@@ -2722,8 +3536,8 @@ func (m *menuState) menuQUIC(cfg scanConfig) {
 		jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
 	}
 	fmt.Printf("QUIC targets=%d sni=%s\n", len(ips), sni)
-	open, total := runJobs(jobs, cfg, func(j job) Result { return checkQUIC(j.ip, j.sni, cfg.timeout) })
-	finish(open, total, cfg)
+	open, all, total := runJobs(jobs, cfg, func(j job) Result { return checkQUIC(j.ip, j.sni, cfg.timeout) })
+	finish(open, all, total, cfg)
 }
 
 // menuRecheck: test only the hosts that were open last time.
@@ -2764,6 +3578,6 @@ func (m *menuState) menuRecheck(cfg scanConfig) {
 		}
 		check = sniChecker(cfg.timeout)
 	}
-	open, total := runJobs(jobs, cfg, check)
-	finish(open, total, cfg)
+	open, all, total := runJobs(jobs, cfg, check)
+	finish(open, all, total, cfg)
 }
