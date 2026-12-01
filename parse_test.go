@@ -919,6 +919,28 @@ func TestMenuAskIntAndBool(t *testing.T) {
 	}
 }
 
+func TestMenuMoreTools(t *testing.T) {
+	// 0 goes straight back to the main menu.
+	m := newTestMenu("0\n")
+	m.menuMoreTools()
+	if m.eof {
+		t.Fatal("menuMoreTools(\"0\") must not set eof")
+	}
+	// A tool runs, then the submenu shows again; 0 backs out.
+	// Item 2 is Diff; missing files print an error and return.
+	m = newTestMenu("2\nno-such-old.json\nno-such-new.json\n0\n")
+	m.menuMoreTools()
+	if m.eof {
+		t.Fatal("menuMoreTools(diff then 0) must not set eof")
+	}
+	// EOF backs out instead of looping forever.
+	m = newTestMenu("")
+	m.menuMoreTools()
+	if !m.eof {
+		t.Fatal("menuMoreTools(EOF) must set eof")
+	}
+}
+
 func TestMenuPickModeTCP(t *testing.T) {
 	// Mode 1 (TCP) + Enter for the default ports 443,53,80.
 	m := newTestMenu("1\n\n")

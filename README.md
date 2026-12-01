@@ -72,9 +72,9 @@ two setup questions, then shows the scan list:
      which Iran resolvers answer from outside, which SNIs Iran IPs accept.
 
 Then pick a scan — only the essentials, with sensible defaults
-(press Enter to accept the default). The other modes (diff, reverse
-IP, re-check, subdomain scan, full sweep, IP list, standalone DoT/DoH)
-still work from the command-line flags — they just left the menu:
+(press Enter to accept the default). The advanced tools live one
+level deeper, under item 8 ("ابزارهای بیشتر"), so the main list
+stays short:
 
 | # | Menu item | What it does (same code as the flags) |
 |---|---|---|
@@ -85,7 +85,21 @@ still work from the command-line flags — they just left the menu:
 | 5 | اسکن TCP | رنج‌های ایران (نمونه‌ای) یا CIDR دلخواه |
 | 6 | تست QUIC | پروب QUIC روی UDP/443 برای IPهای هدف |
 | 7 | تنظیمات | فایل خروجی، برچسب، CSV، سرعت، ورکر، تایم‌اوت |
+| 8 | ابزارهای بیشتر | منوی ابزارهای پیشرفته (جدول بعدی) |
 | 0 | خروج | — |
+
+ابزارهای بیشتر (منوی دوم):
+
+| # | Submenu item | What it does |
+|---|---|---|
+| 1 | IP معکوس | کدام سایت‌ها یک IP مشترک دارند (کاندید SNI fronting) |
+| 2 | مقایسه‌ی دو نتیجه | تغییرها بین دو اجرا (باز/بسته شدن، تغییر رأی) |
+| 3 | چک دوباره‌ی نتایج باز | فقط هدف‌های قبلاً باز، دوباره تست شوند |
+| 4 | اسکن ساب‌دامین | پیدا کردن SNI برای یک دامنه (bug-host) |
+| 5 | اسکن کامل | بررسی سریع + DNS + SNI + نمونه‌ی رنج‌ها، با هم |
+| 6 | اسکن لیست IP | TCP، DNS، SNI یا QUIC روی یک فایل لیست |
+| 7 | تست DoT / DoH | DNS روی TLS (853) و روی HTTPS (443)، جدا از اسکن DNS |
+| 0 | بازگشت | برگشت به منوی اصلی |
 
 The menu is all Persian now (technical words stay in English: DNS,
 SNI, QUIC, TCP, CIDR, CSV, IP). Numbers can be typed in Persian too
@@ -97,8 +111,10 @@ else `./data` next to where you run it, else the installed folder
 says where it looked and how to fix it.
 
 After a scan finishes it prints the short summary (تمام شد: N بررسی،
-M باز) and the saved files, then returns to the menu. `0` exits,
-Ctrl+C exits, and closing the terminal (EOF) exits too.
+M باز) and the saved files, then returns to the menu it came from
+(main menu, or the "ابزارهای بیشتر" submenu). `0` in the submenu
+goes back to the main menu; `0` in the main menu exits. Ctrl+C
+exits, and closing the terminal (EOF) exits too.
 With any flag given, the menu never appears — the flags run exactly
 as before. (Piped stdin with no flags prints usage instead of the menu.)
 
@@ -364,8 +380,10 @@ All v2 flags and the menu still work; v3 only adds.
 
 Menu: the resolver sweep (option 2) now does the deep hijack check,
 and the QUIC probe was added (now option 6). The subdomain scan and
-reverse IP later left the menu in the cleanup — they still work from
-the flags.
+reverse IP first left the menu in the cleanup — they still work from
+the flags — and later came back under item 8 ("ابزارهای بیشتر"),
+together with diff, re-check, full sweep, IP list scan and the
+standalone DoT/DoH test.
 
 ### Output changes / تغییر خروجی
 
@@ -475,16 +493,18 @@ bypass — same reasons as v3. The scanner stays one Go file, stdlib only.
 | `-tag` | _(empty)_ | Label stamped on results, e.g. `foreign-server` / برچسب اسکن |
 | `-dns2` | _(empty)_ | Second probe domain for resolver sweeps / دامنه دوم برای تست |
 | `-diff` | _(empty)_ | Compare two results files: `-diff old.json,new.json` / مقایسه دو خروجی |
-| `-menu` | `false` | Interactive menu — the 7 essentials, plus Settings / منوی کوتاه |
+| `-menu` | `false` | Interactive menu — 7 essentials + a "More tools" submenu / منوی دسته‌بندی‌شده |
 
-The menu (bare run, or `-menu`) covers the essentials only — quick
-check, DNS sweep with DoT/DoH and a second domain, site check with
-optional QUIC, SNI scan, TCP scan (Iran ranges or a custom CIDR),
-QUIC probe — plus a Settings item for output prefix, tag, CSV, rate,
-workers and timeout. The other modes (diff, reverse IP, re-check,
-subdomain scan, full sweep, IP list, standalone DoT/DoH) still work
-from the flags. The menu also finds the installed data folder by
-itself now. See "Menu mode" above.
+The menu (bare run, or `-menu`) is two levels: the main list covers
+the essentials — quick check, DNS sweep with DoT/DoH and a second
+domain, site check with optional QUIC, SNI scan, TCP scan (Iran
+ranges or a custom CIDR), QUIC probe — plus a Settings item for
+output prefix, tag, CSV, rate, workers and timeout. Item 8,
+"ابزارهای بیشتر", opens the advanced tools: reverse IP, diff,
+re-check, subdomain scan, full sweep, IP list scan and standalone
+DoT/DoH. Every one of those also still works from the flags. The
+menu also finds the installed data folder by itself now. See "Menu
+mode" above.
 
 ### Live re-test still needed / هنوز باید روی سرور واقعی تست شود
 

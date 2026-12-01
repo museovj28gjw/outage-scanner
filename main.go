@@ -3314,6 +3314,7 @@ func runMenu(dataDir string) {
 			"اسکن TCP — رنج‌های ایران (نمونه‌ای) یا CIDR دلخواه",
 			"تست QUIC — پروب UDP/443 روی IPهای هدف",
 			"تنظیمات — فایل خروجی، برچسب، CSV، سرعت، ورکر، تایم‌اوت",
+			"ابزارهای بیشتر — اسکن‌های پیشرفته",
 		})
 		if choice == 0 {
 			fmt.Println("خداحافظ.")
@@ -3337,12 +3338,57 @@ func runMenu(dataDir string) {
 			m.menuQUIC()
 		case 7:
 			m.menuSettings()
+		case 8:
+			m.menuMoreTools()
 		}
 		if m.eof {
 			return
 		}
 		// finish() already printed the short summary (تمام شد: N بررسی،
 		// M باز) and where the files were saved — loop back to the menu.
+	}
+}
+
+// menuMoreTools: the advanced tools, in a submenu — the main menu
+// stays short, and these still reuse the same functions the flags
+// call. After a tool finishes, the submenu shows again; 0 goes
+// back to the main menu.
+func (m *menuState) menuMoreTools() {
+	for {
+		choice := m.askChoice("ابزارهای بیشتر", []string{
+			"IP معکوس — کدام سایت‌ها یک IP مشترک دارند",
+			"مقایسه‌ی دو نتیجه — تغییرها بین دو اجرا",
+			"چک دوباره‌ی نتایج باز — فقط هدف‌های قبلاً باز",
+			"اسکن ساب‌دامین — پیدا کردن SNI برای یک دامنه",
+			"اسکن کامل — همه‌ی اسکن‌های اصلی با هم",
+			"اسکن لیست IP — TCP، DNS، SNI یا QUIC روی یک فایل",
+			"تست DoT / DoH — DNS روی TLS و HTTPS",
+		})
+		if choice == 0 || m.eof {
+			return
+		}
+		switch choice {
+		case 1:
+			m.menuReverse()
+		case 2:
+			m.menuDiff()
+		case 3:
+			m.menuRecheck()
+		case 4:
+			m.menuSubdomains()
+		case 5:
+			m.menuFullSweep()
+		case 6:
+			m.menuListScan()
+		case 7:
+			m.menuDotDoh()
+		}
+		if m.eof {
+			return
+		}
+		// finish() already printed the short summary (تمام شد: N بررسی،
+		// M باز) — loop back to the submenu. (menuReverse and
+		// menuDiff print their own output instead of calling finish.)
 	}
 }
 
