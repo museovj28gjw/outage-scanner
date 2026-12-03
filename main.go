@@ -29,6 +29,12 @@
 //     No settings, no submenu, no setup questions up front; the
 //     Iran/abroad view is asked once, only when the SNI scan needs it.
 //
+// v5 menu/installer fixes: Enter on the main menu no longer quits;
+// every menu scan writes its own results-<kind>-<time>.json (no more
+// overwriting); size guard, EOF checks and honest file errors in the
+// menu; DNS replies are matched by transaction ID; install.sh opens
+// the menu after installing.
+//
 // v4 fixes kept (from the scan engine): CIDR masked to the network
 // address; IPv6 CIDR is a clear error, not a panic; the range-size
 // guard runs before building the IP list; ALL verdicts are saved;
@@ -62,6 +68,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	mrand "math/rand"
 	"net"
 	"os"
@@ -543,7 +550,6 @@ func sampleRanges(path string, maxIPs int, shuffle bool) ([]string, error) {
 		}
 	}
 	if shuffle {
-		mrand.Seed(time.Now().UnixNano())
 		mrand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	}
 	return out, nil
@@ -1178,21 +1184,30 @@ func (c *dnsClient) close() { c.conn.Close() }
 func (c *dnsClient) query(domain string, qtype uint16, dnssec bool) (dnsReply, error) {
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
+		q := buildDNSQueryType(domain, qtype, dnssec)
 		c.conn.SetDeadline(time.Now().Add(c.timeout))
-		if _, err := c.conn.Write(buildDNSQueryType(domain, qtype, dnssec)); err != nil {
+		if _, err := c.conn.Write(q); err != nil {
 			return dnsReply{}, err
 		}
 		buf := make([]byte, 4096)
-		n, err := c.conn.Read(buf)
-		if err != nil {
-			lastErr = err
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
+		for {
+			n, err := c.conn.Read(buf)
+			if err != nil {
+				lastErr = err
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					break // retry once
+				}
+				return dnsReply{}, err
+			}
+			// A late reply to an EARLIER query (a retry, or the previous
+			// qtype) on this shared socket must not be taken as the answer
+			// to this one: the transaction ID has to match.
+			if n < 2 || buf[0] != q[0] || buf[1] != q[1] {
 				continue
 			}
-			return dnsReply{}, err
+			return parseDNSResponseFull(buf[:n])
 		}
-		return parseDNSResponseFull(buf[:n])
 	}
 	return dnsReply{}, lastErr
 }
@@ -1538,7 +1553,7 @@ func checkDNSDeep(ip string, dc deepDNSConfig, control controlSet) Result {
 	var allAnswers []string
 	var dnssec, edns bool
 	var firstReply dnsReply
-	var replyOK bool
+	var replyOK, haveFirst bool
 	for _, qt := range dc.qtypes {
 		// DO-bit first, plain fallback (item 9).
 		rep, err := client.queryEDNS(dc.domain, qt)
@@ -1546,9 +1561,10 @@ func checkDNSDeep(ip string, dc deepDNSConfig, control controlSet) Result {
 			continue
 		}
 		replyOK = true
-		if qt == 1 {
-			firstReply = rep
+		if qt == 1 || !haveFirst {
+			firstReply = rep // prefer the A reply; else the first one we got
 		}
+		haveFirst = true
 		if rep.ad {
 			dnssec = true
 		}
@@ -1615,7 +1631,7 @@ func checkDoT(ip, domain string, qtypes []uint16, control controlSet, timeout ti
 	conn.SetDeadline(time.Now().Add(timeout))
 	var firstReply dnsReply
 	var allAnswers []string
-	var replyOK bool
+	var replyOK, haveFirst bool
 	for _, qt := range qtypes {
 		q := buildDNSQueryType(domain, qt, true)
 		frame := make([]byte, 2+len(q))
@@ -1641,9 +1657,10 @@ func checkDoT(ip, domain string, qtypes []uint16, control controlSet, timeout ti
 			break
 		}
 		replyOK = true
-		if qt == 1 {
-			firstReply = rep
+		if qt == 1 || !haveFirst {
+			firstReply = rep // prefer the A reply; else the first one we got
 		}
+		haveFirst = true
 		allAnswers = append(allAnswers, rep.a...)
 		allAnswers = append(allAnswers, rep.aaaa...)
 	}
@@ -2054,22 +2071,38 @@ func (m *menuState) askChoice(title string, options []string) int {
 }
 
 func (m *menuState) askChoiceZero(title, zero string, options []string) int {
+	return m.pick(title, zero, options, true)
+}
+
+// pick prints a numbered list and returns the chosen number (0 = the
+// "zero" line). Digits are shown and asked in the same (Latin) form;
+// Persian digits are still accepted when typed. emptyExits says what a
+// bare Enter does: in sub-questions it means "back" (0); on the main
+// menu it must NOT quit the program, so it just asks again. EOF always
+// returns 0.
+func (m *menuState) pick(title, zero string, options []string, emptyExits bool) int {
 	fmt.Println()
-	fmt.Println(title)
+	fmt.Println(paint("1;36", "▌ "+title))
 	for i, o := range options {
-		fmt.Printf("  %d) %s\n", i+1, o)
+		fmt.Printf("  %s %s\n", paint("1;32", fmt.Sprintf("%d)", i+1)), o)
 	}
-	fmt.Printf("  0) %s\n", zero)
+	fmt.Printf("  %s %s\n", paint("1;31", "0)"), zero)
 	for {
-		fmt.Printf("انتخاب [%s-%s]: ", faNum(0), faNum(len(options)))
+		fmt.Printf("%s", paint("1", fmt.Sprintf("انتخاب [0-%d]: ", len(options))))
 		s := m.readLine()
-		if m.eof || s == "" {
+		if m.eof {
 			return 0
+		}
+		if s == "" {
+			if emptyExits {
+				return 0
+			}
+			continue
 		}
 		if n, ok := parseMenuChoice(s, len(options)); ok {
 			return n
 		}
-		fmt.Printf("عدد %s تا %s را بنویس.\n", faNum(0), faNum(len(options)))
+		fmt.Printf("عدد 0 تا %d را بنویس.\n", len(options))
 	}
 }
 
@@ -2083,7 +2116,7 @@ func (m *menuState) askInt(prompt string, def, min, max int) int {
 		if n, ok := parseMenuInt(s, def, min, max); ok {
 			return n
 		}
-		fmt.Printf("عدد %s تا %s را بنویس (یا اینتر برای %s).\n", faNum(min), faNum(max), faNum(def))
+		fmt.Printf("عدد %d تا %d را بنویس (یا اینتر برای %d).\n", min, max, def)
 	}
 }
 
@@ -2137,6 +2170,70 @@ func (m *menuState) askView() bool {
 	return true
 }
 
+// scanOutName gives every menu scan its own output prefix, e.g.
+// results-tcp-20261203-232000. Before this, every scan wrote
+// results.json and silently overwrote the previous scan's files.
+func scanOutName(kind string, t time.Time) string {
+	return fmt.Sprintf("results-%s-%s", kind, t.Format("20060102-150405"))
+}
+
+// fileErrText: a missing file gets the "where is the data folder"
+// help; any other error (e.g. a bad line inside the file) is shown as is,
+// instead of wrongly claiming the file was not found.
+func fileErrText(path string, err error) string {
+	if errors.Is(err, fs.ErrNotExist) {
+		return dataErrText(path, err)
+	}
+	return fmt.Sprintf("%s: %v", path, err)
+}
+
+// sizeOK is the menu's size guard. The command line uses guardSize
+// (which exits the program); inside the menu a too-big scan must only
+// be refused, not kill the whole menu.
+func (m *menuState) sizeOK(checks int) bool {
+	const hardLimit = 500000
+	if checks > hardLimit {
+		fmt.Printf("اسکن خیلی بزرگ است: %d بررسی (حد %d). تعداد را کم کن.\n", checks, hardLimit)
+		return false
+	}
+	if checks > 100000 {
+		fmt.Printf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد.\n", checks)
+	}
+	return true
+}
+
+// logoLines is the GABRIEL logo (printed in red).
+var logoLines = []string{
+	" ██████╗  █████╗ ██████╗ ██████╗ ██╗███████╗██╗",
+	"██╔════╝ ██╔══██╗██╔══██╗██╔══██╗██║██╔════╝██║",
+	"██║  ███╗███████║██████╔╝██████╔╝██║█████╗  ██║",
+	"██║   ██║██╔══██║██╔══██╗██╔══██╗██║██╔══╝  ██║",
+	"╚██████╔╝██║  ██║██████╔╝██║  ██║██║███████╗███████╗",
+	" ╚═════╝ ╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚══════╝╚══════╝",
+}
+
+// useColor: colors only on a real terminal; NO_COLOR=1 turns them off.
+var useColor = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" && isTerminalFile(os.Stdout)
+
+// paint wraps s in an ANSI style (e.g. "1;31" = bold red) when colors are on.
+func paint(style, s string) string {
+	if !useColor {
+		return s
+	}
+	return "\x1b[" + style + "m" + s + "\x1b[0m"
+}
+
+// printLogo prints the red GABRIEL logo and the tool name under it.
+func printLogo() {
+	fmt.Println()
+	for _, l := range logoLines {
+		fmt.Println("  " + paint("1;31", l))
+	}
+	fmt.Println("  " + paint("2", "──────────────────────────────────────────────────────"))
+	fmt.Println("  " + paint("1", "outage-scanner v5") + paint("2", "   ·   IP  ·  DNS  ·  SNI"))
+	fmt.Println("  " + paint("2", "──────────────────────────────────────────────────────"))
+}
+
 func runMenu(dataDir string) {
 	m := &menuState{reader: bufio.NewReader(os.Stdin), dataDir: dataDir}
 	// Ctrl+C exits the menu cleanly instead of dying mid-scan.
@@ -2149,25 +2246,21 @@ func runMenu(dataDir string) {
 	}()
 	defer signal.Stop(sigCh)
 
-	fmt.Println("==================================================")
-	fmt.Println("  outage-scanner v5 — اسکنر قطعی اینترنت")
-	fmt.Println("  توی قطعی اینترنت چی هنوز کار می‌کند؟")
-	fmt.Println("  تست IP، تست DNS، اسکن SNI.")
-	fmt.Println("==================================================")
-	fmt.Println("هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری.")
+	printLogo()
+	fmt.Println()
+	fmt.Println(paint("33", "هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری."))
 
-	// بدون پرسش اولیه: منو مستقیم باز می‌شود. سؤال ایران/خارج
-	// فقط وقتی پرسیده می‌شود که یک اسکن واقعاً به آن نیاز داشته
-	// باشد، و فقط یک بار.
+	// No setup questions: the menu opens directly. The Iran/abroad
+	// question is asked only when a scan really needs it, and only once.
 	m.cfg = scanConfig{workers: 100, timeout: 2 * time.Second, out: "results", dataDir: dataDir}
 
-	// منوی اصلی: فقط ۳ قابلیت. چیز دیگری نیست.
+	// The main menu: 3 features + exit. Nothing else.
 	for {
-		choice := m.askChoiceZero("منوی اصلی", "خروج", []string{
+		choice := m.pick("منوی اصلی", "خروج", []string{
 			"تست IP (TCP)",
-			"تست DNS",
+			"تست DNS ریزالورها",
 			"اسکن SNI",
-		})
+		}, false)
 		if choice == 0 || m.eof {
 			fmt.Println("خداحافظ.")
 			return
@@ -2187,25 +2280,38 @@ func runMenu(dataDir string) {
 }
 
 // menuResolverSweep: the whole resolvers file, deep hijack check, with
-// optional DoT / DoH on the same IPs and a second probe domain.
+// an optional DoT / DoH pass on the same IPs.
 // It calls runResolverSweep — the same code the -resolvers flag uses.
 func (m *menuState) menuResolverSweep() {
 	fmt.Println()
-	fmt.Println("--- تست DNS (بررسی عمیق) ---")
+	fmt.Println("--- تست DNS ---")
 	fmt.Println("هر ریزالور A و AAAA می‌گیرد و جوابش با ریزالورهای مطمئن مقایسه می‌شود.")
 	resFile := m.askString("فایل ریزالورها", dataPath(m.dataDir, "resolvers.txt"))
+	domain := m.askString("دامنه‌ی تست", "example.com")
+	extra := m.askBool("DoT و DoH هم تست شود؟ (کندتر)", false)
+	if m.eof {
+		return
+	}
 	ips, bad, err := loadIPList(resFile)
 	if err != nil {
-		fmt.Println(dataErrText(resFile, err))
+		fmt.Println(fileErrText(resFile, err))
+		return
+	}
+	if len(ips) == 0 {
+		fmt.Printf("%s هیچ ریزالور معتبری ندارد.\n", resFile)
 		return
 	}
 	if bad > 0 {
 		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
 	}
-	fmt.Printf("فایل %d ریزالور دارد. اسکن کامل کمی طول می‌کشد.\n", len(ips))
-	domain := m.askString("دامنه‌ی تست", "example.com")
-	dot := m.askBool("DoT هم تست شود؟", false)
-	doh := m.askBool("DoH هم تست شود؟", false)
+	checks := len(ips)
+	if extra {
+		checks *= 3
+	}
+	fmt.Printf("%d ریزالور. اسکن کامل کمی طول می‌کشد.\n", len(ips))
+	if !m.sizeOK(checks) {
+		return
+	}
 	qtypes, err := parseQtypes("A,AAAA")
 	if err != nil {
 		fmt.Printf("نوع رکورد خراب است: %v\n", err)
@@ -2213,57 +2319,49 @@ func (m *menuState) menuResolverSweep() {
 	}
 	cfg := m.cfg
 	cfg.rate = 200
+	cfg.out = scanOutName("dns", time.Now())
 	opts := resolverSweepOptions{
 		domain:   domain,
-		dns2:     "",
 		qtypes:   qtypes,
 		controls: []string{"8.8.8.8", "1.1.1.1"},
-		dot:      dot,
-		doh:      doh,
+		dot:      extra,
+		doh:      extra,
 	}
 	open, all, total := runResolverSweep(ips, opts, cfg)
 	finish(open, all, total, cfg)
 }
 
-// menuSNIScan: pick an SNI (or several) and target IPs.
+// menuSNIScan: pick an SNI (or the whole list) and target IPs.
 func (m *menuState) menuSNIScan() {
-	cfg := m.cfg
 	fmt.Println()
 	fmt.Println("--- اسکن SNI ---")
-	how := m.askChoice("یک SNI یا یک لیست کامل؟", []string{
-		"یک SNI",
-		"فایل لیست SNI",
+	how := m.askChoice("کدام SNI؟", []string{
+		"یک SNI (خودم می‌نویسم)",
+		"همه‌ی لیست SNI",
 	})
-	if how == 0 {
+	if how == 0 || m.eof {
 		return
 	}
-	sniFile := dataPath(m.dataDir, "sni-candidates.txt")
 	var snis []string
 	if how == 2 {
+		sniFile := dataPath(m.dataDir, "sni-candidates.txt")
 		list, err := loadDomains(sniFile)
 		if err != nil {
-			fmt.Println(dataErrText(sniFile, err))
+			fmt.Println(fileErrText(sniFile, err))
 			return
 		}
 		snis = list
-		fmt.Printf("دارم %d نام SNI را از %s تست می‌کنم.\n", len(snis), sniFile)
+		fmt.Printf("%d نام SNI از %s.\n", len(snis), sniFile)
 	} else {
-		cands, _ := loadDomains(sniFile)
-		if len(cands) > 0 {
-			opts := append([]string{}, cands...)
-			opts = append(opts, "خودم می‌نویسم")
-			pick := m.askChoice("کدام SNI؟", opts)
-			if pick == 0 {
-				return
-			}
-			if pick == len(opts) {
-				snis = []string{m.askString("نام SNI", "www.google.com")}
-			} else {
-				snis = []string{cands[pick-1]}
-			}
-		} else {
-			snis = []string{m.askString("نام SNI", "www.google.com")}
+		name := strings.ToLower(m.askString("نام SNI", "www.google.com"))
+		if m.eof {
+			return
 		}
+		if !strings.Contains(name, ".") || strings.ContainsAny(name, " /\\") {
+			fmt.Printf("نام SNI درست نیست: %q\n", name)
+			return
+		}
+		snis = []string{name}
 	}
 	// The view (Iran/abroad) is asked once, only when a scan needs it.
 	if !m.askView() {
@@ -2274,10 +2372,13 @@ func (m *menuState) menuSNIScan() {
 		// Outbound view: handshake to well-known foreign IPs with this SNI.
 		defTargets = "1.1.1.1/32,8.8.8.8/32,9.9.9.9/32"
 	} else {
-		// Inbound view: test Iran IPs with this SNI (default: first range).
+		// Inbound view: test Iran IPs with this SNI (default: one range).
 		defTargets = "2.57.3.0/24"
 	}
 	raw := m.askString("CIDR هدف (با کاما جدا کن)", defTargets)
+	if m.eof {
+		return
+	}
 	var ips []string
 	for _, c := range strings.Split(raw, ",") {
 		c = strings.TrimSpace(c)
@@ -2290,18 +2391,27 @@ func (m *menuState) menuSNIScan() {
 			return
 		}
 		ips = append(ips, expanded...)
+		if len(ips) > maxCIDRSize {
+			fmt.Printf("رنج خیلی بزرگ است (حداکثر %d IP).\n", maxCIDRSize)
+			return
+		}
 	}
-	if len(ips) > 65536 {
-		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
+	if len(ips) == 0 {
+		fmt.Println("هیچ IP هدفی نیست.")
 		return
 	}
-	var jobs []job
+	if !m.sizeOK(len(ips) * len(snis)) {
+		return
+	}
+	jobs := make([]job, 0, len(ips)*len(snis))
 	for _, ip := range ips {
 		for _, sni := range snis {
 			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
 		}
 	}
-	fmt.Printf("SNI=%v هدف‌ها=%d\n", snis, len(ips))
+	fmt.Printf("%d IP × %d SNI = %d بررسی.\n", len(ips), len(snis), len(jobs))
+	cfg := m.cfg
+	cfg.out = scanOutName("sni", time.Now())
 	open, all, total := runJobs(jobs, cfg, sniChecker(cfg.timeout))
 	finish(open, all, total, cfg)
 }
@@ -2315,75 +2425,62 @@ func (m *menuState) menuTCPScan() {
 		"رنج‌های ایران — نمونه‌ای، نه همه‌ی کشور",
 		"CIDR دلخواه — یک رنج که خودم می‌دهم",
 	})
-	if which == 0 {
+	if which == 0 || m.eof {
 		return
 	}
+	var ips []string
 	if which == 1 {
-		m.menuRangesScan()
+		rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
+		fmt.Println("فایل ~۱۰٫۸ میلیون IP دارد. هیچ‌وقت همه را اسکن نمی‌کنیم؛")
+		fmt.Println("نمونه از هر دو سر هر رنج برداشته می‌شود.")
+		maxIPs := m.askInt("چند IP نمونه بردارم؟", 1000, 1, 100000)
+		shuffle := m.askBool("نمونه قاطی شود؟", false)
+		if m.eof {
+			return
+		}
+		var err error
+		ips, err = sampleRanges(rangesFile, maxIPs, shuffle)
+		if err != nil {
+			fmt.Println(fileErrText(rangesFile, err))
+			return
+		}
 	} else {
-		m.menuCustomCIDR()
+		cidr := m.askString("CIDR (مثلاً 1.2.3.0/24 یا 8.8.8.8/32)", "8.8.8.8/32")
+		if m.eof {
+			return
+		}
+		var err error
+		ips, err = expandCIDR(cidr)
+		if err != nil {
+			fmt.Printf("CIDR خراب است: %v\n", err)
+			return
+		}
 	}
-}
-
-// menuRangesScan: sampled TCP scan of the Iran ranges file.
-func (m *menuState) menuRangesScan() {
-	cfg := m.cfg
-	fmt.Println()
-	fmt.Println("--- تست IP — رنج‌های ایران (نمونه‌ای) ---")
-	rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
-	fmt.Println("کل فایل حدود ۱۰٫۸ میلیون IP دارد. ما هیچ‌وقت همه را اسکن نمی‌کنیم.")
-	fmt.Println("نمونه از هر دو سر هر رنج برداشته می‌شود.")
-	maxIPs := m.askInt("چند IP نمونه بردارم؟", 1000, 1, 100000)
-	shuffle := m.askBool("نمونه قاطی شود؟", false)
-	portsStr := m.askString("پورت‌ها", "443")
+	portsStr := m.askString("پورت‌ها (با کاما)", "443")
+	if m.eof {
+		return
+	}
 	ports, err := parsePorts(portsStr)
 	if err != nil {
 		fmt.Printf("پورت خراب است: %v\n", err)
 		return
 	}
-	ips, err := sampleRanges(rangesFile, maxIPs, shuffle)
-	if err != nil {
-		fmt.Println(dataErrText(rangesFile, err))
+	if len(ips) == 0 {
+		fmt.Println("هیچ IP هدفی نیست.")
 		return
 	}
-	var jobs []job
+	if !m.sizeOK(len(ips) * len(ports)) {
+		return
+	}
+	jobs := make([]job, 0, len(ips)*len(ports))
 	for _, ip := range ips {
 		for _, p := range ports {
 			jobs = append(jobs, job{ip: ip, port: p})
 		}
 	}
-	fmt.Printf("%d ‏IP در %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))
+	fmt.Printf("%d IP × %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))
+	cfg := m.cfg
+	cfg.out = scanOutName("tcp", time.Now())
 	open, all, total := runJobs(jobs, cfg, tcpChecker(cfg.timeout))
 	finish(open, all, total, cfg)
-}
-
-// menuCustomCIDR: TCP scan of one CIDR.
-func (m *menuState) menuCustomCIDR() {
-	fmt.Println()
-	fmt.Println("--- تست IP — CIDR دلخواه ---")
-	cidr := m.askString("CIDR (مثلاً 1.2.3.0/24 یا 8.8.8.8/32)", "8.8.8.8/32")
-	ips, err := expandCIDR(cidr)
-	if err != nil {
-		fmt.Printf("CIDR خراب است: %v\n", err)
-		return
-	}
-	if len(ips) > 65536 {
-		fmt.Printf("رنج خیلی بزرگ است: %d ‏IP (حداکثر 65536).\n", len(ips))
-		return
-	}
-	portsStr := m.askString("پورت‌ها", "443")
-	ports, err := parsePorts(portsStr)
-	if err != nil {
-		fmt.Printf("پورت خراب است: %v\n", err)
-		return
-	}
-	var jobs []job
-	for _, ip := range ips {
-		for _, p := range ports {
-			jobs = append(jobs, job{ip: ip, port: p})
-		}
-	}
-	guardSize(len(jobs), m.cfg)
-	open, all, total := runJobs(jobs, m.cfg, tcpChecker(m.cfg.timeout))
-	finish(open, all, total, m.cfg)
 }
