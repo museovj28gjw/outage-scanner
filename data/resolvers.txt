@@ -1,6 +1,6 @@
 # DNS resolvers to test (UDP/53) — outage-scanner data file
 # Generated: 2026-11-30
-# Total: 12028 resolvers = 37 well-known + 5737 from Arian's list + 6254 extra from public-dns.info
+# Total: 12036 resolvers = 45 well-known + 5737 from Arian's list + 6254 extra from public-dns.info + 8 added 2026-12-03
 # Sources:
 #  - Well-known public anycast resolvers (Google, Cloudflare, Quad9, OpenDNS, Yandex, AdGuard,
 #    CleanBrowsing, Control D, NextDNS, Mullvad, dns0.eu, DNS.WATCH, UncensoredDNS, Comodo,
@@ -12044,3 +12044,13 @@
 223.171.87.172
 223.197.185.46
 223.255.176.195
+
+# --- More well-known public resolvers (added 2026-12-03) ---
+176.103.130.130  # AdGuard default
+176.103.130.131  # AdGuard default
+1.1.1.3  # Cloudflare family
+1.0.0.3  # Cloudflare family
+208.67.222.123  # OpenDNS FamilyShield
+208.67.220.123  # OpenDNS FamilyShield
+185.121.177.177  # DNS.SB
+185.121.177.179  # DNS.SB

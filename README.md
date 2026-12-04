@@ -1,20 +1,4 @@
-# outage-scanner v5
-
-اسکنر ساده‌ی شبکه با Go — فقط کتابخانه‌ی استاندارد، بدون هیچ وابستگی خارجی.
-برای اینکه بفهمیم موقع قطعی اینترنت چه چیزی هنوز کار می‌کند.
-
-A simple network scanner in Go — stdlib only, no external dependencies.
-It does exactly **3 things**:
-
-| # | قابلیت / Feature | کار / What it does |
-|---|---|---|
-| 1 | **تست IP** (TCP) | کدام IPها روی پورت‌های داده‌شده باز هستند (پیش‌فرض 443). یک CIDR یا نمونه‌ای از رنج‌های ایران. / TCP connect scan of a CIDR or a sample of the Iran ranges. |
-| 2 | **تست DNS** | تست ریزالورها با حکم عمیق نسبت به ریزالورهای مطمئن: `clean / hijacked / filtered / refused / timeout`. A + AAAA، DNSSEC، EDNS، تست wildcard. DoT/DoH فقط به‌عنوان بخش اختیاری همین اسکن. / Resolver sweep with deep verdicts. |
-| 3 | **اسکن SNI** | TLS handshake با یک SNI روی IPهای هدف؛ حکم بر اساس SAN: `sni-match / sni-wildcard / sni-mismatch`. / TLS handshake with an SNI, SAN-aware verdicts. |
-
-> ⚠️ **هشدار / Warning** — فقط رنج‌هایی را اسکن کنید که مال خودتان است یا اجازه‌ی تستشان را دارید.
-> اسکن واقعی را روی سرور خودتان انجام دهید، نه روی لپ‌تاپ.
-> Only scan ranges you own or are allowed to test. Run real scans on your own server.
+# outage-scanner
 
 ## نصب / Install
 
@@ -24,17 +8,19 @@ It does exactly **3 things**:
 curl -Ls https://raw.githubusercontent.com/museovj28gjw/outage-scanner/main/install.sh | sudo bash
 ```
 
-یا اول فایل را دانلود کن:
+برای شاخه‌ی v6 (هنوز روی main نیست):
 
 ```bash
-curl -Ls https://raw.githubusercontent.com/museovj28gjw/outage-scanner/main/install.sh -o install.sh
-sudo bash install.sh
+curl -Ls https://raw.githubusercontent.com/museovj28gjw/outage-scanner/v6/install.sh -o install.sh
+sudo BRANCH=v6 bash install.sh
 ```
 
-نصب‌کننده: Go (نسخه ۱٫۲۳ یا بالاتر) را در صورت نبودن نصب می‌کند، سورس را می‌سازد،
-`/usr/local/bin/outage-scanner` و `/usr/local/share/outage-scanner/data` را نصب می‌کند
-و **بلافاصله منوی اسکنر را باز می‌کند**. نتیجه‌ی اسکن‌ها در همان پوشه‌ای ذخیره می‌شود
-که نصب‌کننده را از آن اجرا کردی. اگر فقط نصب می‌خواهی (بدون منو):
+نصب‌کننده: Go نسخه‌ی ۱٫۲۴ یا بالاتر را در صورت نبودن خودش دانلود و نصب
+می‌کند (نسخه‌ی `apt install golang-go` روی بیشتر سرورها قدیمی‌تر از ۱٫۲۴
+است و کافی نیست)، سورس را می‌سازد، `/usr/local/bin/outage-scanner` و
+`/usr/local/share/outage-scanner/data` را نصب می‌کند و **بلافاصله منوی
+اسکنر را باز می‌کند**. نتیجه‌ی اسکن‌ها در همان پوشه‌ای ذخیره می‌شود که
+نصب‌کننده را از آن اجرا کردی. اگر فقط نصب می‌خواهی (بدون منو):
 
 ```bash
 curl -Ls https://raw.githubusercontent.com/museovj28gjw/outage-scanner/main/install.sh | sudo bash -s -- --no-menu
@@ -42,9 +28,46 @@ curl -Ls https://raw.githubusercontent.com/museovj28gjw/outage-scanner/main/inst
 
 بعد از نصب، هر وقت خواستی فقط بنویس: `outage-scanner`
 
-The installer installs Go >= 1.23 if needed, builds, installs, and then
-opens the menu right away (it also works through `curl | bash`: the menu
-reads the keyboard from `/dev/tty`).
+نصب آفلاین (در قطعی، بدون GitHub و go.dev و apt):
+
+```bash
+sudo bash install.sh --local outage-scanner-v6.0.0-linux-amd64.tar.gz
+```
+
+اگر فایل `.sha256` کنار tarball باشد، hash خودکار چک می‌شود؛ اگر نباشد،
+hash محاسبه‌شده چاپ می‌شود تا خودت مقایسه کنی. tarball را با `release.sh`
+می‌سازی (`VERSION=v6.0.0 bash release.sh` — برای amd64 و arm64).
+
+## قابلیت‌ها — فقط ۳ تا
+
+| # | قابلیت | حکم‌ها |
+|---|---|---|
+| 1 | **تست IP** (TCP) | `open / refused / timeout / unreachable / closed` |
+| 2 | **تست DNS** | `clean / hijacked / filtered / refused / timeout / nxdomain / servfail / nodata / error / open-unverified` + `blockpage` فقط وقتی جواب داخل رنج شناخته‌شده‌ی صفحه‌ی فیلتر ایران `10.10.34.0/23` باشد. بقیه‌ی جواب‌های خصوصی `hijacked` می‌مانند و برچسب `private-answer` در Detail می‌گیرند. A + AAAA، DNSSEC، EDNS، تست wildcard. DoT/DoH و TCP/53 فقط به‌عنوان بخش اختیاری همین اسکن. |
+| 3 | **اسکن SNI** | مرحله‌ای: `tcp-timeout / tcp-refused / tls-timeout / tls-reset / tls-alert / tls-ok` + حکم SAN: `tls-ok/sni-match / sni-wildcard / sni-mismatch / sni-no-cert`. `tls-alert` یعنی مسیر باز است (قبلاً با RST یکی شمرده می‌شد). خط مبنا با SNI خنثی: `sni-blocked / ip-blocked / sni-allowed`. front-check اختیاری با `-host`. |
+
+SNI-spoofing فقط وقتی کار می‌کند که کنترل بر اساس SNI باشد؛ اگر قطعی بر
+اساس لیست سفید IP/ASN باشد، فقط IPهای لیست سفید کار می‌کنند — برای همین
+اسکن کامل ایران لازم است.
+
+## اسکن کامل ایران (تست IP، از سرور خارج)
+
+همه‌ی رنج‌های ایران (`data/iran-ranges.txt`، حدود ۱۰٫۸ میلیون IP) با ترتیب
+شبه‌تصادفی، حافظه‌ی ثابت و خروجی جریانی. فقط از سرور خودت اجرا کن — نه از
+کامپیوتر شخصی و نه از شبکه‌ای که مال تو نیست.
+
+```bash
+outage-scanner -all-ranges -yes -seed 7 -rate 500 -out results-full -vantage abroad
+```
+
+- بدون `-all-ranges` و `-yes` با هم، اسکن رد می‌شود و هشدار abuse چاپ می‌شود.
+- نرخ پیش‌فرض ۵۰۰ در ثانیه یعنی حدود ۶ ساعت برای ۱۰٫۸ میلیون IP روی یک
+  پورت. با `-rate 3000` حدود ۱ ساعت می‌شود، ولی خطر شکایت abuse بیشتر است.
+- `-resume` از `<out>.state.json` ادامه می‌دهد (Ctrl+C هم چک‌پوینت می‌سازد).
+- `-tls-verify`: روی 443 باز handshakeـِ TLS هم می‌زند (`tls-ok / tcp-only`).
+- `data/exclude.txt` + رنج‌های private/reserved/multicast هرگز اسکن نمی‌شوند.
+- IPای که از بیرون جواب می‌دهد فقط «کاندید» است — اثبات نهایی دسترسی باید
+  از داخل همان شبکه باشد.
 
 ## منو / Menu
 
@@ -62,14 +85,18 @@ reads the keyboard from `/dev/tty`).
 - فقط همین ۳ گزینه + خروج. تنظیمات و زیرمنوی دیگری نیست.
 - هر گزینه فقط همان چیزی را می‌پرسد که لازم دارد، و با اینتر مقدار پیش‌فرض قبول می‌شود.
 - روی منوی اصلی، اینتر خالی خارج نمی‌شود؛ فقط `0` (یا Ctrl+C) خارج می‌شود.
-- سؤال «سرور کجاست؟ (ایران / خارج)» فقط یک بار، و فقط داخل اسکن SNI پرسیده می‌شود.
+- سؤال «سرور کجاست؟» (ایران / خارج) فقط یک بار، و فقط وقتی لازم است پرسیده می‌شود.
 - اعداد فارسی هم قبول است (۳ مثل 3).
 - هر اسکن فایل‌های خودش را دارد: `results-tcp-<تاریخ>-<ساعت>.json`، `results-dns-...`، `results-sni-...`
   (اسکن بعدی فایل قبلی را پاک نمی‌کند).
-- اسکن خیلی بزرگ (بیش از ۵۰۰٬۰۰۰ بررسی) در منو رد می‌شود و منو بسته نمی‌شود.
+- اسکن معمولیِ خیلی بزرگ (بیش از ۵۰۰٬۰۰۰ بررسی) در منو رد می‌شود؛ اسکن کامل
+  ایران گزینه‌ی جدا با هشدار و تأیید صریح است.
+- در منو، وقتی محل سرور «ایران» است، اسکن SNI گزینه‌ی «لبه‌های CDN» را به‌عنوان
+  هدف پیشنهاد می‌کند.
 
 پوشه‌ی دیتا خودکار پیدا می‌شود: `-data` اگر داده شود، وگرنه `./data`، وگرنه
-`/usr/local/share/outage-scanner/data`.
+`/usr/local/share/outage-scanner/data`. اگر پوشه‌ی دیتا روی دیسک نباشد، داده‌های
+داخل باینری در پوشه‌ی کش ساخته می‌شوند؛ پوشه‌ی دیتای کاربر هرگز بازنویسی نمی‌شود.
 
 ## خط فرمان / Command line
 
@@ -78,13 +105,18 @@ reads the keyboard from `/dev/tty`).
 outage-scanner -cidr 1.2.3.0/24 -ports 443,80
 outage-scanner -ranges data/iran-ranges.txt -max-ips 1000 -shuffle -ports 443 -rate 500
 
+# 1b. اسکن کامل ایران (فقط از سرور خودت)
+outage-scanner -all-ranges -yes -seed 7 -rate 500 -out results-full -vantage abroad
+outage-scanner -all-ranges -yes -resume -out results-full
+
 # 2. تست DNS
-outage-scanner -resolvers data/resolvers.txt -dns example.com -workers 200 -rate 200
-outage-scanner -resolvers data/resolvers.txt -dot -doh        # DoT/DoH فقط داخل همین اسکن
+outage-scanner -resolvers data/resolvers.txt -dns example.com -dns2 google.com -workers 200 -rate 200
+outage-scanner -resolvers data/resolvers.txt -dot -doh -tcp53   # فقط داخل همین اسکن
 
 # 3. اسکن SNI
 outage-scanner -cidr 1.1.1.1/32 -sni www.google.com
 outage-scanner -cidr 2.57.3.0/24 -sni-list data/sni-candidates.txt
+outage-scanner -cidr 1.1.1.1/32 -sni www.google.com -sni-baseline example.com -host www.google.com -vantage iran
 ```
 
 | Flag | Default | معنی / Meaning |
@@ -95,59 +127,84 @@ outage-scanner -cidr 2.57.3.0/24 -sni-list data/sni-candidates.txt
 | `-ranges` | | فایل CIDR برای نمونه‌برداری، مثلاً `data/iran-ranges.txt` |
 | `-max-ips` | `1000` | سقف نمونه از `-ranges` |
 | `-shuffle` | `false` | نمونه قاطی شود |
+| `-all-ranges` | `false` | اسکن کامل ایران (با `-yes` لازم است) |
+| `-seed` | `0` | seed ترتیب اسکن کامل (همان seed = همان ترتیب) |
+| `-resume` | `false` | ادامه‌ی اسکن کامل از `<out>.state.json` |
+| `-tls-verify` | `false` | در اسکن کامل، روی 443 باز TLS هم چک شود |
 | `-resolvers` | | فایل ریزالورها (تست DNS) |
 | `-dns` | | دامنه‌ی تست DNS (پیش‌فرض در sweep: `example.com`) |
 | `-dns2` | | دامنه‌ی دوم برای دقت بیشتر |
 | `-qtypes` | `A,AAAA` | نوع رکوردها |
 | `-control` | `8.8.8.8,1.1.1.1` | ریزالورهای مطمئن برای مقایسه |
 | `-dot` / `-doh` | `false` | فقط همراه `-resolvers` |
+| `-tcp53` | `false` | در sweep ریزالورها، TCP/53 هم dial شود |
 | `-sni` | | یک SNI روی پورت 443 |
 | `-sni-list` | | فایل SNI (هر خط یک نام) |
-| `-workers` | `100` | تعداد تست همزمان |
+| `-sni-baseline` | | SNI خنثی برای خط مبنا در اسکن SNI |
+| `-host` | | Host برای front-check اختیاری در اسکن SNI |
+| `-vantage` | | محل اسکن: `iran` / `abroad` / `mobile` |
+| `-workers` | `100` | تعداد تست همزمان (اسکن کامل: پیش‌فرض ۵۰۰) |
 | `-timeout` | `2s` | مهلت هر تست |
-| `-rate` | `0` | سقف تست در ثانیه (0 = بدون سقف) |
+| `-rate` | `0` | سقف تست در ثانیه (0 = بدون سقف؛ اسکن کامل: پیش‌فرض ۵۰۰) |
 | `-out` | `results` | پیشوند خروجی |
 | `-tag` | | برچسب روی همه‌ی نتیجه‌ها (مثلاً `foreign-server`) |
-| `-yes` | `false` | رد کردن تأیید اسکن بزرگ (بیش از ۵۰۰٬۰۰۰ بررسی) |
+| `-yes` | `false` | رد کردن تأیید اسکن بزرگ (بیش از ۵۰۰٬۰۰۰ بررسی) و اسکن کامل |
 | `-data` | `data` | پوشه‌ی فایل‌های دیتا |
 
 ## خروجی / Output
 
-هر اسکن دقیقاً دو فایل JSON می‌نویسد، و چیز دیگری نه:
+اسکن معمولی دو فایل JSON می‌نویسد:
 
 - `<out>.json` — فقط نتیجه‌های باز
-- `<out>-verdicts.json` — همه‌ی حکم‌ها (open, hijacked, filtered, refused, timeout, ...)
+- `<out>-verdicts.json` — همه‌ی حکم‌ها
+
+اسکن کامل ایران سه فایل می‌نویسد:
+
+- `<out>.jsonl` — جریانی، هر خط یک JSON؛ فقط open و refused
+- `<out>.state.json` — چک‌پوینت برای `-resume`
+- `<out>-prefixes.json` — خلاصه‌ی /24 (مرتب‌شده)
 
 ```json
-{"ip":"8.8.8.8","port":443,"open":true,"latency_ms":15,"mode":"tcp"}
+{"ip":"8.8.8.8","port":443,"open":true,"latency_ms":15,"mode":"tcp","vantage":"abroad","ts":"2026-12-03T20:45:03Z"}
 ```
+
+هر نتیجه `vantage` (محل اسکن: `iran` / `abroad` / `mobile`) و `ts` (زمان
+اسکن، RFC3339) دارد؛ اگر خالی باشند حذف می‌شوند.
 
 ## فایل‌های دیتا / Data files
 
 | File | Contents |
 |---|---|
 | `data/iran-ranges.txt` | 1,976 CIDR، 10,841,088 IP (RIPE NCC، 2026-11-28، مقایسه با ipdeny) |
-| `data/resolvers.txt` | 12,028 ریزالور (معروف‌ها + لیست Arian + public-dns.info) |
+| `data/resolvers.txt` | 12,036 ریزالور (معروف‌ها + لیست Arian + public-dns.info) |
 | `data/resolvers-private.txt` | 130 ریزالور خصوصی 10.x — فقط از داخل شبکه‌ی ایران کار می‌کند |
-| `data/sni-candidates.txt` | 22 نام SNI (جهانی، گیمینگ/CDN، ایرانی) |
+| `data/sni-candidates.txt` | 67 نام SNI (جهانی، گیمینگ/CDN، ایرانی) |
+| `data/cdn-ranges.txt` | 285 CIDR از منابع رسمی (Google، Cloudflare، Fastly، CloudFront) |
+| `data/exclude.txt` | رنج‌های private/reserved/multicast که هرگز اسکن نمی‌شوند |
+| `data/ipv6-targets.txt` | 8 هدف IPv6 شناخته‌شده (فقط لیست هدف، نه اسکن رنج) |
 
 ## ساخت و تست / Build & test
 
 ```bash
 go vet ./...
-go test ./...        # 35 test: 29 در parse_test.go + 6 در menu_test.go
+go test -race ./...   # 70 تست
 go build -o outage-scanner .
 ```
 
-نیاز به Go 1.23 یا بالاتر. / Needs Go 1.23+.
+نیاز به Go 1.24 یا بالاتر. / Needs Go 1.24+.
 
 ## فایل‌ها / Files
 
-- `main.go` — کل کد اسکنر
-- `parse_test.go`, `menu_test.go` — تست‌ها
-- `install.sh` — نصب‌کننده (می‌سازد، نصب می‌کند، منو را باز می‌کند)
+- `main.go` — کد اصلی اسکنر
+- `fullscan.go` — اسکن کامل ایران
+- `snistage.go` — اسکن SNI مرحله‌ای
+- `dnsx.go` — حکم بلاک‌پیج و TCP/53 و IPv6
+- `embed.go` — داده‌های داخل باینری (نصب آفلاین)
+- `parse_test.go`, `menu_test.go`, `fullscan_test.go`, `snistage_test.go`, `dnsx_test.go`, `embed_test.go` — تست‌ها
+- `install.sh` — نصب‌کننده (می‌سازد، نصب می‌کند، منو را باز می‌کند؛ `--local` آفلاین)
+- `release.sh` — ساخت tarball آفلاین (amd64 + arm64 + sha256)
 - `data/` — فایل‌های دیتا
-- `go.mod` — بدون وابستگی
+- `go.mod` — بدون وابستگی (فقط stdlib)
 
 ## قابلیت‌های حذف‌شده / Removed
 
