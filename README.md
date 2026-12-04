@@ -176,9 +176,9 @@ outage-scanner -cidr 1.1.1.1/32 -sni www.google.com -sni-baseline example.com -h
 | File | Contents |
 |---|---|
 | `data/iran-ranges.txt` | 1,976 CIDR، 10,841,088 IP (RIPE NCC، 2026-11-28، مقایسه با ipdeny) |
-| `data/resolvers.txt` | 12,036 ریزالور (معروف‌ها + لیست Arian + public-dns.info) |
+| `data/resolvers.txt` | 19,649 ریزالور (معروف‌ها + لیست Arian + public-dns.info) |
 | `data/resolvers-private.txt` | 130 ریزالور خصوصی 10.x — فقط از داخل شبکه‌ی ایران کار می‌کند |
-| `data/sni-candidates.txt` | 67 نام SNI (جهانی، گیمینگ/CDN، ایرانی) |
+| `data/sni-candidates.txt` | 220 نام SNI (جهانی، گیمینگ/CDN، ایرانی) |
 | `data/cdn-ranges.txt` | 285 CIDR از منابع رسمی (Google، Cloudflare، Fastly، CloudFront) |
 | `data/exclude.txt` | رنج‌های private/reserved/multicast که هرگز اسکن نمی‌شوند |
 | `data/ipv6-targets.txt` | 8 هدف IPv6 شناخته‌شده (فقط لیست هدف، نه اسکن رنج) |

@@ -84,3 +84,191 @@ www.khabaronline.ir
 www.tabnak.ir
 www.alibaba.ir
 www.sheypoor.com
+
+# --- Added 2026-12-04: expensive-to-block SNIs ---
+# Blocking these breaks widely-used essential services (OS updates, app
+# stores, office/cloud logins, payment, CDNs), so they are costly for a
+# censor to block and good SNI-spoofing / fronting candidates.
+
+# --- Microsoft: OS updates, Office 365, Azure, login ---
+update.microsoft.com
+windowsupdate.microsoft.com
+download.microsoft.com
+login.microsoftonline.com
+login.live.com
+account.microsoft.com
+teams.microsoft.com
+outlook.office365.com
+outlook.office.com
+onedrive.live.com
+graph.microsoft.com
+portal.azure.com
+azure.microsoft.com
+support.microsoft.com
+officecdn.microsoft.com
+config.office.com
+setup.office.com
+go.microsoft.com
+learn.microsoft.com
+answers.microsoft.com
+admin.microsoft.com
+www.microsoft365.com
+
+# --- Apple: software update, iCloud, App Store, push ---
+mesu.apple.com
+gdmf.apple.com
+swscan.apple.com
+swdist.apple.com
+swcdn.apple.com
+updates-http.cdn-apple.com
+xp.apple.com
+push.apple.com
+gateway.icloud.com
+setup.icloud.com
+mask.icloud.com
+itunes.apple.com
+apps.apple.com
+support.apple.com
+idmsa.apple.com
+appleid.apple.com
+
+# --- Google: accounts, Play, APIs, services ---
+accounts.google.com
+android.googleapis.com
+play.googleapis.com
+ssl.gstatic.com
+fonts.googleapis.com
+fonts.gstatic.com
+ajax.googleapis.com
+clients1.google.com
+safebrowsing.googleapis.com
+update.googleapis.com
+mtalk.google.com
+fcm.googleapis.com
+firebaseinstallations.googleapis.com
+connectivitycheck.gstatic.com
+lh3.googleusercontent.com
+docs.google.com
+calendar.google.com
+translate.googleapis.com
+www.google-analytics.com
+scholar.google.com
+books.google.com
+news.google.com
+maps.google.com
+play.google.com
+store.google.com
+one.google.com
+gemini.google.com
+
+# --- Cloudflare ---
+cdnjs.cloudflare.com
+developers.cloudflare.com
+one.one.one.one
+blog.cloudflare.com
+community.cloudflare.com
+dash.cloudflare.com
+api.cloudflare.com
+
+# --- Amazon / AWS ---
+aws.amazon.com
+console.aws.amazon.com
+s3.amazonaws.com
+ec2.amazonaws.com
+d1.awsstatic.com
+
+# --- GitHub ---
+api.github.com
+raw.githubusercontent.com
+objects.githubusercontent.com
+codeload.github.com
+gist.github.com
+education.github.com
+docs.github.com
+
+# --- CDNs / developer infrastructure ---
+cdn.jsdelivr.net
+unpkg.com
+code.jquery.com
+cdn.staticfile.org
+registry.npmjs.org
+pypi.org
+files.pythonhosted.org
+i.ytimg.com
+yt3.ggpht.com
+
+# --- Payment (expensive to block: breaks e-commerce) ---
+www.paypal.com
+api.paypal.com
+www.stripe.com
+api.stripe.com
+checkout.stripe.com
+www.visa.com
+www.mastercard.com
+
+# --- More social / messaging ---
+web.whatsapp.com
+web.telegram.org
+signal.org
+www.messenger.com
+www.snapchat.com
+www.pinterest.com
+www.tumblr.com
+www.quora.com
+www.medium.com
+
+# --- More video / streaming ---
+www.dailymotion.com
+www.vimeo.com
+www.primevideo.com
+www.hulu.com
+www.disneyplus.com
+
+# --- Shopping ---
+www.ebay.com
+www.booking.com
+www.airbnb.com
+www.aliexpress.com
+
+# --- News / education ---
+www.bbc.com
+www.cnn.com
+en.wikipedia.org
+www.wikimedia.org
+www.coursera.org
+www.udemy.com
+www.khanacademy.org
+www.edx.org
+
+# --- AI services ---
+www.openai.com
+api.openai.com
+chatgpt.com
+www.anthropic.com
+www.claude.ai
+
+# --- Device vendors ---
+www.samsung.com
+www.mi.com
+www.huawei.com
+
+# --- More Iranian essential services (costly to block domestically) ---
+www.irib.ir
+www.mehrnews.com
+www.isna.ir
+www.tasnimnews.com
+www.farsnews.ir
+www.yjc.ir
+www.shaparak.ir
+my.gov.ir
+www.post.ir
+www.irancell.ir
+www.mci.ir
+www.rightel.ir
+www.tci.ir
+www.telewebion.com
+www.shatel.ir
+www.hamshahrionline.ir
+www.zarinpal.com
+www.cbi.ir
+www.bmi.ir
