@@ -246,6 +246,9 @@ api.openai.com
 chatgpt.com
 www.anthropic.com
 www.claude.ai
+www.deepseek.com
+chat.deepseek.com
+api.deepseek.com
 
 # --- Device vendors ---
 www.samsung.com
@@ -272,3 +275,171 @@ www.hamshahrionline.ir
 www.zarinpal.com
 www.cbi.ir
 www.bmi.ir
+
+# --- Added 2026-12-04 (round 2): more expensive-to-block SNIs ---
+# Second round: more hosts of the same big providers, more banks, more
+# Iranian government/university/telecom services, work tools, CDNs and
+# developer infrastructure. Same bar: blocking them breaks essential
+# services, so they are costly for a censor to block.
+
+# --- More Microsoft: Azure login, Xbox, Office portal ---
+login.windows.net
+management.azure.com
+portal.office.com
+www.xboxlive.com
+account.xbox.com
+www.msn.com
+www.windows.com
+
+# --- More Google: Meet, Classroom, Chat, Photos, Cloud ---
+meet.google.com
+classroom.google.com
+chat.google.com
+photos.google.com
+myaccount.google.com
+support.google.com
+cloud.google.com
+music.youtube.com
+studio.youtube.com
+m.youtube.com
+
+# --- More Apple: Music, TV, News, Store ---
+music.apple.com
+tv.apple.com
+news.apple.com
+store.apple.com
+
+# --- More Amazon / AWS ---
+signin.aws.amazon.com
+
+# --- More CDNs / developer infrastructure ---
+www.akamaihd.net
+edgesuite.net
+archive.ubuntu.com
+deb.debian.org
+hub.docker.com
+www.stackoverflow.com
+download.mozilla.org
+www.kernel.org
+
+# --- More work / productivity tools ---
+www.slack.com
+app.slack.com
+www.webex.com
+www.teamviewer.com
+www.notion.so
+www.figma.com
+www.canva.com
+www.trello.com
+www.box.com
+www.atlassian.com
+
+# --- More payment ---
+www.americanexpress.com
+
+# --- More social / messaging ---
+www.threads.net
+bsky.app
+www.viber.com
+
+# --- More streaming ---
+www.max.com
+
+# --- More gaming ---
+www.nintendo.com
+www.ea.com
+www.riotgames.com
+
+# --- More AI ---
+www.perplexity.ai
+copilot.microsoft.com
+
+# --- More global news ---
+www.reuters.com
+www.nytimes.com
+www.theguardian.com
+www.aljazeera.com
+
+# --- More global essentials ---
+web.archive.org
+www.duckduckgo.com
+mail.yahoo.com
+
+# --- More Iranian banks ---
+www.banksaderat.ir
+www.tejaratbank.ir
+www.banksepah.ir
+www.refah-bank.ir
+www.postbank.ir
+www.parsian-bank.ir
+www.enbank.ir
+
+# --- More Iranian government / universities / telecom / payment ---
+www.khamenei.ir
+www.president.ir
+www.dolat.ir
+www.majles.ir
+www.ut.ac.ir
+www.sharif.ir
+www.aut.ac.ir
+www.iust.ac.ir
+www.asiatech.ir
+www.hiweb.ir
+www.zibal.ir
+www.idpay.ir
+www.myket.ir
+
+# --- Added 2026-12-04 (round 3, Claude): DNS-CHECKED 2026-12-04 ---
+# All 40 domains resolve (checked from outside Iran; Neo verified
+# 43/43 incl. the 3 DeepSeek domains added below in the AI section).
+# NOTE: some of these normally work over HTTP/80 (OCSP, CRL,
+# captive.apple.com, www.msftconnecttest.com) — if their TLS handshakes
+# fail in scan results, drop those first.
+
+# Apple (official enterprise-network list)
+albert.apple.com
+captive.apple.com
+gs.apple.com
+time.apple.com
+time-ios.apple.com
+appldnld.apple.com
+gg.apple.com
+osrecovery.apple.com
+swdownload.apple.com
+updates.cdn-apple.com
+certs.apple.com
+crl.apple.com
+ocsp.apple.com
+ocsp2.apple.com
+valid.apple.com
+account.apple.com
+appleid.cdn-apple.com
+gsa.apple.com
+
+# Microsoft (official Windows endpoints list)
+ctldl.windowsupdate.com
+www.msftconnecttest.com
+licensing.mp.microsoft.com
+wdcp.microsoft.com
+definitionupdates.microsoft.com
+settings-win.data.microsoft.com
+edge.microsoft.com
+msedge.api.cdp.microsoft.com
+officeclient.microsoft.com
+logincdn.msauth.net
+config.teams.microsoft.com
+
+# Certificate validation
+ocsp.digicert.com
+crl3.digicert.com
+crl4.digicert.com
+
+# Iranian government and essential services
+my.tax.gov.ir
+www.tax.gov.ir
+www.tamin.ir
+eservices.tamin.ir
+adliran.ir
+www.sanjesh.org
+www.medu.gov.ir
+www.ssaa.ir
