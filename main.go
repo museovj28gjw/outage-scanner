@@ -178,7 +178,7 @@ func main() {
 	// usual error, not silently fall back to the cache.
 	if !setFlags["data"] {
 		if dd, err := ensureDataDir(dataDir); err != nil {
-			fmt.Fprintf(os.Stderr, "هشدار: نتوانستم پوشه‌ی data را آماده کنم: %v\n", err)
+			fmt.Fprint(os.Stderr, fa(fmt.Sprintf("هشدار: نتوانستم پوشه‌ی data را آماده کنم: %v\n", err)))
 		} else {
 			dataDir = dd
 		}
@@ -385,7 +385,7 @@ func main() {
 }
 
 func fatalf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	fmt.Fprintln(os.Stderr, fa(fmt.Sprintf(format, args...)))
 	os.Exit(1)
 }
 
@@ -397,7 +397,7 @@ func guardSize(jobs int, cfg scanConfig) {
 		fatalf("اسکن خیلی بزرگ است: %d بررسی (حد %d). رنج را کوچک‌تر کن، -max-ips را کم کن، یا اگر واقعاً همین را می‌خواهی -yes بده.", jobs, hardLimit)
 	}
 	if jobs > 100000 {
-		fmt.Printf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد و ترافیک زیادی می‌سازد.\n", jobs)
+		fmt.Print(fa(fmt.Sprintf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد و ترافیک زیادی می‌سازد.\n", jobs)))
 	}
 }
 
@@ -439,14 +439,14 @@ func finish(open, all []Result, total int, cfg scanConfig) {
 	}
 	out = strings.TrimSuffix(out, ".json")
 	if err := saveJSON(out+".json", open); err != nil {
-		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", out+".json", err)
+		fmt.Fprint(os.Stderr, fa(fmt.Sprintf("نتوانستم %s را بنویسم: %v\n", out+".json", err)))
 	} else {
-		fmt.Printf("نتیجه‌های باز (%d از %d) در %s.json ذخیره شد\n", len(open), total, out)
+		fmt.Print(fa(fmt.Sprintf("نتیجه‌های باز (%d از %d) در %s.json ذخیره شد\n", len(open), total, out)))
 	}
 	if err := saveJSON(out+"-verdicts.json", all); err != nil {
-		fmt.Fprintf(os.Stderr, "نتوانستم %s را بنویسم: %v\n", out+"-verdicts.json", err)
+		fmt.Fprint(os.Stderr, fa(fmt.Sprintf("نتوانستم %s را بنویسم: %v\n", out+"-verdicts.json", err)))
 	} else {
-		fmt.Printf("همه‌ی %d رأی در %s-verdicts.json ذخیره شد\n", len(all), out)
+		fmt.Print(fa(fmt.Sprintf("همه‌ی %d رأی در %s-verdicts.json ذخیره شد\n", len(all), out)))
 	}
 }
 
@@ -2345,7 +2345,7 @@ func runMenu(dataDir string) {
 
 	printLogo()
 	fmt.Println()
-	fmt.Println(paint("33", fa("هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری.")))
+	fmt.Println(paint("33", fa("هشدار: فقط رنج مجاز را اسکن کن.")))
 
 	// No setup questions: the menu opens directly. The Iran/abroad
 	// question is asked only when a scan really needs it, and only once.
@@ -2382,7 +2382,7 @@ func runMenu(dataDir string) {
 func (m *menuState) menuResolverSweep() {
 	fmt.Println()
 	fmt.Println(fa("--- تست DNS ---"))
-	fmt.Println("هر ریزالور A و AAAA می‌گیرد و جوابش با ریزالورهای مطمئن مقایسه می‌شود.")
+	fmt.Println(fa("هر ریزالور A و AAAA می‌گیرد و جوابش با ریزالورهای مطمئن مقایسه می‌شود."))
 	resFile := m.askString("فایل ریزالورها", dataPath(m.dataDir, "resolvers.txt"))
 	domain := m.askString("دامنه‌ی تست", "example.com")
 	// Second (filtered) domain: a neutral first domain (example.com)
@@ -2401,11 +2401,11 @@ func (m *menuState) menuResolverSweep() {
 		return
 	}
 	if len(ips) == 0 {
-		fmt.Printf("%s هیچ ریزالور معتبری ندارد.\n", resFile)
+		fmt.Print(fa(fmt.Sprintf("%s هیچ ریزالور معتبری ندارد.\n", resFile)))
 		return
 	}
 	if bad > 0 {
-		fmt.Printf("هشدار: %d خط خراب رد شد\n", bad)
+		fmt.Print(fa(fmt.Sprintf("هشدار: %d خط خراب رد شد\n", bad)))
 	}
 	checks := len(ips)
 	if extra {
@@ -2414,13 +2414,13 @@ func (m *menuState) menuResolverSweep() {
 	if dns2 != "" {
 		checks += len(ips) // second-domain pass
 	}
-	fmt.Printf("%d ریزالور. اسکن کامل کمی طول می‌کشد.\n", len(ips))
+	fmt.Print(fa(fmt.Sprintf("%d ریزالور. اسکن کامل کمی طول می‌کشد.\n", len(ips))))
 	if !m.sizeOK(checks) {
 		return
 	}
 	qtypes, err := parseQtypes("A,AAAA")
 	if err != nil {
-		fmt.Printf("نوع رکورد خراب است: %v\n", err)
+		fmt.Print(fa(fmt.Sprintf("نوع رکورد خراب است: %v\n", err)))
 		return
 	}
 	cfg := m.cfg
@@ -2458,14 +2458,14 @@ func (m *menuState) menuSNIScan() {
 			return
 		}
 		snis = list
-		fmt.Printf("%d نام SNI از %s.\n", len(snis), sniFile)
+		fmt.Print(fa(fmt.Sprintf("%d نام SNI از %s.\n", len(snis), sniFile)))
 	} else {
 		name := strings.ToLower(m.askString("نام SNI", "www.google.com"))
 		if m.eof {
 			return
 		}
 		if !strings.Contains(name, ".") || strings.ContainsAny(name, " /\\") {
-			fmt.Printf("نام SNI درست نیست: %q\n", name)
+			fmt.Print(fa(fmt.Sprintf("نام SNI درست نیست: %q\n", name)))
 			return
 		}
 		snis = []string{name}
@@ -2521,18 +2521,18 @@ func (m *menuState) menuSNIScan() {
 			}
 			expanded, err := expandCIDR(c)
 			if err != nil {
-				fmt.Printf("CIDR خراب است %q: %v\n", c, err)
+				fmt.Print(fa(fmt.Sprintf("CIDR خراب است %q: %v\n", c, err)))
 				return
 			}
 			ips = append(ips, expanded...)
 			if len(ips) > maxCIDRSize {
-				fmt.Printf("رنج خیلی بزرگ است (حداکثر %d IP).\n", maxCIDRSize)
+				fmt.Print(fa(fmt.Sprintf("رنج خیلی بزرگ است (حداکثر %d IP).\n", maxCIDRSize)))
 				return
 			}
 		}
 	}
 	if len(ips) == 0 {
-		fmt.Println("هیچ IP هدفی نیست.")
+		fmt.Println(fa("هیچ IP هدفی نیست."))
 		return
 	}
 	if !m.sizeOK(len(ips) * len(snis)) {
@@ -2552,7 +2552,7 @@ func (m *menuState) menuSNIScan() {
 			jobs = append(jobs, job{ip: ip, port: 443, sni: sni})
 		}
 	}
-	fmt.Printf("%d IP × %d SNI = %d بررسی.\n", len(ips), len(snis), len(jobs))
+	fmt.Print(fa(fmt.Sprintf("%d IP × %d SNI = %d بررسی.\n", len(ips), len(snis), len(jobs))))
 	cfg := m.cfg
 	cfg.out = scanOutName("sni", time.Now())
 	open, all, total := runJobs(jobs, cfg, sniStagedChecker(cfg.timeout, baseline, host))
@@ -2592,8 +2592,8 @@ func (m *menuState) menuTCPScan() {
 		}
 	} else if which == 1 {
 		rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
-		fmt.Println("فایل ~۱۰٫۸ میلیون IP دارد. هیچ‌وقت همه را اسکن نمی‌کنیم؛")
-		fmt.Println("نمونه از هر دو سر هر رنج برداشته می‌شود.")
+		fmt.Println(fa("فایل ~۱۰٫۸ میلیون IP دارد. هیچ‌وقت همه را اسکن نمی‌کنیم؛"))
+		fmt.Println(fa("نمونه از هر دو سر هر رنج برداشته می‌شود."))
 		maxIPs := m.askInt("چند IP نمونه بردارم؟", 1000, 1, 100000)
 		shuffle := m.askBool("نمونه قاطی شود؟", false)
 		if m.eof {
@@ -2613,7 +2613,7 @@ func (m *menuState) menuTCPScan() {
 		var err error
 		ips, err = expandCIDR(cidr)
 		if err != nil {
-			fmt.Printf("CIDR خراب است: %v\n", err)
+			fmt.Print(fa(fmt.Sprintf("CIDR خراب است: %v\n", err)))
 			return
 		}
 	}
@@ -2623,11 +2623,11 @@ func (m *menuState) menuTCPScan() {
 	}
 	ports, err := parsePorts(portsStr)
 	if err != nil {
-		fmt.Printf("پورت خراب است: %v\n", err)
+		fmt.Print(fa(fmt.Sprintf("پورت خراب است: %v\n", err)))
 		return
 	}
 	if len(ips) == 0 {
-		fmt.Println("هیچ IP هدفی نیست.")
+		fmt.Println(fa("هیچ IP هدفی نیست."))
 		return
 	}
 	if !m.sizeOK(len(ips) * len(ports)) {
@@ -2639,7 +2639,7 @@ func (m *menuState) menuTCPScan() {
 			jobs = append(jobs, job{ip: ip, port: p})
 		}
 	}
-	fmt.Printf("%d IP × %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))
+	fmt.Print(fa(fmt.Sprintf("%d IP × %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))))
 	cfg := m.cfg
 	cfg.out = scanOutName("tcp", time.Now())
 	check := tcpChecker(cfg.timeout)
@@ -2671,7 +2671,7 @@ func (m *menuState) menuFullScan() {
 	}
 	ports, err := parsePorts(portsStr)
 	if err != nil {
-		fmt.Printf("پورت خراب است: %v\n", err)
+		fmt.Print(fa(fmt.Sprintf("پورت خراب است: %v\n", err)))
 		return
 	}
 	seed64 := int64(seed)
@@ -2693,7 +2693,7 @@ func (m *menuState) menuFullScan() {
 		OutPrefix:  cfg.out,
 	})
 	if err != nil {
-		fmt.Printf("اسکن کامل انجام نشد: %v\n", err)
+		fmt.Print(fa(fmt.Sprintf("اسکن کامل انجام نشد: %v\n", err)))
 		return
 	}
 	_ = stats

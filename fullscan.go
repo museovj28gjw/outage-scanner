@@ -848,15 +848,15 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	if rate > 0 {
 		est = time.Duration(totalChecks/int64(rate)) * time.Second
 	}
-	fmt.Printf("اسکن کامل ایران: %d IP × %d پورت = %d بررسی\n", totalIPs, len(ports), totalChecks)
+	fmt.Print(fa(fmt.Sprintf("اسکن کامل ایران: %d IP × %d پورت = %d بررسی\n", totalIPs, len(ports), totalChecks)))
 	fmt.Printf("seed=%d workers=%d rate=%d/s timeout=%s tls-verify=%v\n", seed, workers, rate, cfg.timeout, opts.TLSVerify)
 	if resuming {
 		fmt.Printf("ادامه از چک‌پوینت: index=%d checked=%d open=%d refused=%d\n",
 			resumeCP.Index, resumeCP.Checked, resumeCP.Open, resumeCP.Refused)
 	}
-	fmt.Printf("تخمین زمان: حدود %s (با نرخ %d بررسی در ثانیه)\n", formatFullScanDuration(est), rate)
+	fmt.Print(fa(fmt.Sprintf("تخمین زمان: حدود %s (با نرخ %d بررسی در ثانیه)\n", formatFullScanDuration(est), rate)))
 	if opts.TLSVerify {
-		fmt.Println("توجه: TLS فقط روی پورت 443 باز بررسی می‌شود.")
+		fmt.Println(fa("توجه: TLS فقط روی پورت 443 باز بررسی می‌شود."))
 	}
 
 	jw, err := newJSONLWriter(jsonlPath)
@@ -890,10 +890,10 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 		cp.Index = gen.Index()
 		_ = jw.Flush()
 		if err := saveFullScanCheckpoint(statePath, cp); err != nil {
-			fmt.Fprintf(os.Stderr, "هشدار: نتوانستم چک‌پوینت را بنویسم: %v\n", err)
+			fmt.Fprint(os.Stderr, fa(fmt.Sprintf("هشدار: نتوانستم چک‌پوینت را بنویسم: %v\n", err)))
 		}
 		if err := writePrefixSummary(prefixPath, prefixes); err != nil {
-			fmt.Fprintf(os.Stderr, "هشدار: نتوانستم خلاصه‌ی /24 را بنویسم: %v\n", err)
+			fmt.Fprint(os.Stderr, fa(fmt.Sprintf("هشدار: نتوانستم خلاصه‌ی /24 را بنویسم: %v\n", err)))
 		}
 	}
 	sigCh := make(chan os.Signal, 2)
@@ -902,7 +902,7 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	go func() {
 		select {
 		case <-sigCh:
-			fmt.Println("\nقطع شد — چک‌پوینت ذخیره می‌شود؛ با -resume ادامه بده.")
+			fmt.Println(fa("\nقطع شد — چک‌پوینت ذخیره می‌شود؛ با -resume ادامه بده."))
 			saveNow()
 			_ = jw.Close()
 			os.Exit(130)
@@ -1020,7 +1020,7 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 		// stored; timeout/closed/unreachable are only counted.
 		if fr.verdict == "open" || fr.verdict == "refused" {
 			if err := jw.WriteResult(fr.res); err != nil {
-				fmt.Fprintf(os.Stderr, "هشدار: نتوانستم نتیجه را بنویسم: %v\n", err)
+				fmt.Fprint(os.Stderr, fa(fmt.Sprintf("هشدار: نتوانستم نتیجه را بنویسم: %v\n", err)))
 			}
 		}
 	}
@@ -1042,7 +1042,7 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	fmt.Printf("\nتمام شد: %d بررسی، %d باز، %d refused، %d timeout، %d unreachable، %d closed — در %s\n",
 		stats.Checked, stats.Open, stats.Refused, stats.Timeout, stats.Unreachable, stats.Closed,
 		formatFullScanDuration(elapsed))
-	fmt.Printf("زنده‌ها در %s — خلاصه‌ی /24 در %s — چک‌پوینت در %s\n", jsonlPath, prefixPath, statePath)
-	fmt.Println("یادآوری: IPای که از بیرون جواب می‌دهد فقط «کاندید» است — اثبات نهایی دسترسی از داخل همان شبکه لازم است.")
+	fmt.Print(fa(fmt.Sprintf("زنده‌ها در %s — خلاصه‌ی /24 در %s — چک‌پوینت در %s\n", jsonlPath, prefixPath, statePath)))
+	fmt.Println(fa("یادآوری: IPای که از بیرون جواب می‌دهد فقط «کاندید» است — اثبات نهایی دسترسی از داخل همان شبکه لازم است."))
 	return stats, nil
 }
