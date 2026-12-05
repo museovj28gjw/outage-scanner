@@ -428,7 +428,7 @@ func finish(open, all []Result, total int, cfg scanConfig) {
 			open[i].Tag = cfg.tag
 		}
 	}
-	fmt.Printf("\nتمام شد: %d بررسی، %d باز.\n", total, len(open))
+	fmt.Println(fa(fmt.Sprintf("\nتمام شد: %d بررسی، %d باز.", total, len(open))))
 	out := cfg.out
 	if strings.TrimSpace(out) == "" {
 		out = "results"
@@ -876,7 +876,7 @@ func runResolverSweep(ips []string, opts resolverSweepOptions, cfg scanConfig) (
 	total := len(jobs)
 	// Optional DoT / DoH on the same IPs.
 	if opts.dot {
-		fmt.Println("--- DoT (853) ---")
+		fmt.Println(fa("--- DoT (853) ---"))
 		dotCheck := func(j job) Result { return checkDoT(j.ip, opts.domain, opts.qtypes, control, cfg.timeout) }
 		o2, a2 := runOneDotDoh(ips, opts.domain, cfg, 853, dotCheck)
 		open = append(open, o2...)
@@ -884,7 +884,7 @@ func runResolverSweep(ips []string, opts resolverSweepOptions, cfg scanConfig) (
 		total += len(ips)
 	}
 	if opts.doh {
-		fmt.Println("--- DoH (443) ---")
+		fmt.Println(fa("--- DoH (443) ---"))
 		dohCheck := func(j job) Result { return checkDoH(j.ip, opts.domain, opts.qtypes, control, cfg.timeout) }
 		o2, a2 := runOneDotDoh(ips, opts.domain, cfg, 443, dohCheck)
 		open = append(open, o2...)
@@ -2169,13 +2169,13 @@ func (m *menuState) askChoiceZero(title, zero string, options []string) int {
 // returns 0.
 func (m *menuState) pick(title, zero string, options []string, emptyExits bool) int {
 	fmt.Println()
-	fmt.Println(paint("1;36", "▌ "+title))
+	fmt.Println(paint("1;36", "▌ "+fa(title)))
 	for i, o := range options {
-		fmt.Printf("  %s %s\n", paint("1;32", fmt.Sprintf("%d)", i+1)), o)
+		fmt.Printf("  %s %s\n", paint("1;32", fmt.Sprintf("%d)", i+1)), fa(o))
 	}
-	fmt.Printf("  %s %s\n", paint("1;31", "0)"), zero)
+	fmt.Printf("  %s %s\n", paint("1;31", "0)"), fa(zero))
 	for {
-		fmt.Printf("%s", paint("1", fmt.Sprintf("انتخاب [0-%d]: ", len(options))))
+		fmt.Printf("%s", paint("1", fa(fmt.Sprintf("انتخاب [0-%d]: ", len(options)))))
 		s := m.readLine()
 		if m.eof {
 			return 0
@@ -2189,13 +2189,13 @@ func (m *menuState) pick(title, zero string, options []string, emptyExits bool) 
 		if n, ok := parseMenuChoice(s, len(options)); ok {
 			return n
 		}
-		fmt.Printf("عدد 0 تا %d را بنویس.\n", len(options))
+		fmt.Println(fa(fmt.Sprintf("عدد 0 تا %d را بنویس.", len(options))))
 	}
 }
 
 func (m *menuState) askInt(prompt string, def, min, max int) int {
 	for {
-		fmt.Printf("%s [%d]: ", prompt, def)
+		fmt.Printf("%s [%d]: ", fa(prompt), def)
 		s := m.readLine()
 		if m.eof {
 			return def
@@ -2203,12 +2203,12 @@ func (m *menuState) askInt(prompt string, def, min, max int) int {
 		if n, ok := parseMenuInt(s, def, min, max); ok {
 			return n
 		}
-		fmt.Printf("عدد %d تا %d را بنویس (یا اینتر برای %d).\n", min, max, def)
+		fmt.Println(fa(fmt.Sprintf("عدد %d تا %d را بنویس (یا اینتر برای %d).", min, max, def)))
 	}
 }
 
 func (m *menuState) askString(prompt, def string) string {
-	fmt.Printf("%s [%s]: ", prompt, def)
+	fmt.Printf("%s [%s]: ", fa(prompt), def)
 	s := m.readLine()
 	if m.eof || s == "" {
 		return def
@@ -2222,7 +2222,7 @@ func (m *menuState) askBool(prompt string, def bool) bool {
 	if def {
 		defWord = "بله"
 	}
-	fmt.Printf("%s (بله/خیر، پیش‌فرض: %s): ", prompt, defWord)
+	fmt.Printf("%s: ", fa(fmt.Sprintf("%s (بله/خیر، پیش‌فرض: %s)", prompt, defWord)))
 	s := strings.ToLower(m.readLine())
 	if m.eof || s == "" {
 		return def
@@ -2286,11 +2286,11 @@ func fileErrText(path string, err error) string {
 func (m *menuState) sizeOK(checks int) bool {
 	const hardLimit = 500000
 	if checks > hardLimit {
-		fmt.Printf("اسکن خیلی بزرگ است: %d بررسی (حد %d). تعداد را کم کن.\n", checks, hardLimit)
+		fmt.Println(fa(fmt.Sprintf("اسکن خیلی بزرگ است: %d بررسی (حد %d). تعداد را کم کن.", checks, hardLimit)))
 		return false
 	}
 	if checks > 100000 {
-		fmt.Printf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد.\n", checks)
+		fmt.Println(fa(fmt.Sprintf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد.", checks)))
 	}
 	return true
 }
@@ -2334,14 +2334,14 @@ func runMenu(dataDir string) {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
-		fmt.Println("\nخداحافظ.")
+		fmt.Println(fa("\nخداحافظ."))
 		os.Exit(0)
 	}()
 	defer signal.Stop(sigCh)
 
 	printLogo()
 	fmt.Println()
-	fmt.Println(paint("33", "هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری."))
+	fmt.Println(paint("33", fa("هشدار: فقط رنج‌هایی را اسکن کن که اجازه‌ی تستشان را داری.")))
 
 	// No setup questions: the menu opens directly. The Iran/abroad
 	// question is asked only when a scan really needs it, and only once.
@@ -2355,7 +2355,7 @@ func runMenu(dataDir string) {
 			"اسکن SNI",
 		}, false)
 		if choice == 0 || m.eof {
-			fmt.Println("خداحافظ.")
+			fmt.Println(fa("خداحافظ."))
 			return
 		}
 		switch choice {
@@ -2377,7 +2377,7 @@ func runMenu(dataDir string) {
 // It calls runResolverSweep — the same code the -resolvers flag uses.
 func (m *menuState) menuResolverSweep() {
 	fmt.Println()
-	fmt.Println("--- تست DNS ---")
+	fmt.Println(fa("--- تست DNS ---"))
 	fmt.Println("هر ریزالور A و AAAA می‌گیرد و جوابش با ریزالورهای مطمئن مقایسه می‌شود.")
 	resFile := m.askString("فایل ریزالورها", dataPath(m.dataDir, "resolvers.txt"))
 	domain := m.askString("دامنه‌ی تست", "example.com")
@@ -2437,7 +2437,7 @@ func (m *menuState) menuResolverSweep() {
 // menuSNIScan: pick an SNI (or the whole list) and target IPs.
 func (m *menuState) menuSNIScan() {
 	fmt.Println()
-	fmt.Println("--- اسکن SNI ---")
+	fmt.Println(fa("--- اسکن SNI ---"))
 	how := m.askChoice("کدام SNI؟", []string{
 		"یک SNI (خودم می‌نویسم)",
 		"همه‌ی لیست SNI",
@@ -2559,7 +2559,7 @@ func (m *menuState) menuSNIScan() {
 // in one item: first ask which range, then run that scan.
 func (m *menuState) menuTCPScan() {
 	fmt.Println()
-	fmt.Println("--- تست IP ---")
+	fmt.Println(fa("--- تست IP ---"))
 	which := m.askChoice("کدام رنج؟", []string{
 		"رنج‌های ایران — نمونه‌ای، نه همه‌ی کشور",
 		"CIDR دلخواه — یک رنج که خودم می‌دهم",
