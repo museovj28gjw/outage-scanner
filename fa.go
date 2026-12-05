@@ -209,7 +209,13 @@ func faNeedsReshape() bool {
 	case "0":
 		return false
 	}
-	return os.Getenv("TERMUX_VERSION") != ""
+	if os.Getenv("TERMUX_VERSION") != "" {
+		return true
+	}
+	// Older Termux builds may not set TERMUX_VERSION; PREFIX/HOME
+	// still point inside the Termux app sandbox.
+	return strings.Contains(os.Getenv("PREFIX"), "com.termux") ||
+		strings.Contains(os.Getenv("HOME"), "com.termux")
 }
 
 // fa prepares a display string for the current terminal.

@@ -111,3 +111,13 @@ func TestSampleCleanIPsBadCount(t *testing.T) {
 		t.Fatal("negative count must error")
 	}
 }
+
+func TestParseTraceColo(t *testing.T) {
+	body := "fl=123\nip=1.2.3.4\ncolo=FRA\nloc=DE\n"
+	if got := parseTraceColo(body); got != "FRA" {
+		t.Fatalf("colo=%q want FRA", got)
+	}
+	if got := parseTraceColo("no colo here"); got != "" {
+		t.Fatalf("colo=%q want empty", got)
+	}
+}

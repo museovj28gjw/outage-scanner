@@ -12,10 +12,12 @@ package main
 // (https://www.cloudflare.com/ips-v4), same source as data/cdn-ranges.txt.
 
 import (
+	"crypto/tls"
 	"encoding/binary"
 	"fmt"
 	mrand "math/rand"
 	"net"
+	"strings"
 	"time"
 )
 
@@ -96,4 +98,88 @@ func sampleCleanIPs(n int, seed int64) ([]string, error) {
 		return nil, fmt.Errorf("could only sample %d unique clean IPs (wanted %d)", len(out), n)
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------------------
+// Clean-IP verification (accuracy pattern borrowed from SenPaiScanner,
+// MIT; own implementation): a bare TCP connect is NOT proof — DPI can
+// fake-accept, and an anycast address can accept TCP while the edge is
+// dead. So a candidate only counts as clean when a real TLS handshake
+// plus an HTTPS GET /cdn-cgi/trace succeeds and the reply carries a
+// Cloudflare colo. TCP-open-but-unverified is reported as tcp-only.
+// ---------------------------------------------------------------------------
+
+var cleanTraceSNIs = []string{"speed.cloudflare.com", "www.cloudflare.com", "cloudflare.com"}
+
+func cleanChecker(timeout time.Duration) checker {
+	return func(j job) Result { return checkCleanIP(j.ip, j.port, timeout) }
+}
+
+func checkCleanIP(ip string, port int, timeout time.Duration) Result {
+	res := Result{IP: ip, Port: port, Mode: "tcp"}
+	start := time.Now()
+	// Stage 1: TCP reachability.
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, fmt.Sprint(port)), timeout)
+	if err != nil {
+		res.Verdict = dialVerdict(err)
+		res.LatencyMs = time.Since(start).Milliseconds()
+		return res
+	}
+	conn.Close()
+	// Stage 2: TLS + /cdn-cgi/trace, with SNI fallback like SenPai.
+	for _, sni := range cleanTraceSNIs {
+		colo, status, err := cleanTraceProbe(ip, port, sni, timeout)
+		if err == nil && status >= 200 && status < 400 && colo != "" {
+			res.Open = true
+			res.Verdict = "clean"
+			res.Detail = "colo=" + colo + " sni=" + sni
+			res.LatencyMs = time.Since(start).Milliseconds()
+			return res
+		}
+	}
+	res.Verdict = "tcp-only"
+	res.Detail = "tcp open, trace failed"
+	res.LatencyMs = time.Since(start).Milliseconds()
+	return res
+}
+
+// cleanTraceProbe does TLS (SNI=host) to ip:port and GETs /cdn-cgi/trace,
+// returning the colo from the trace body (or CF-Ray header).
+func cleanTraceProbe(ip string, port int, host string, timeout time.Duration) (string, int, error) {
+	d := net.Dialer{Timeout: timeout}
+	raw, err := d.Dial("tcp", net.JoinHostPort(ip, fmt.Sprint(port)))
+	if err != nil {
+		return "", 0, err
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(timeout))
+	tlsConn := tls.Client(raw, &tls.Config{
+		ServerName:         host,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true, // edge identity is proven by the trace colo
+		NextProtos:         []string{"http/1.1"},
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		return "", 0, err
+	}
+	req := fmt.Sprintf("GET /cdn-cgi/trace HTTP/1.1\r\nHost: %s\r\nUser-Agent: outage-scanner\r\nConnection: close\r\n\r\n", host)
+	if _, err := tlsConn.Write([]byte(req)); err != nil {
+		return "", 0, err
+	}
+	body, status, err := readHTTPBody(tlsConn)
+	if err != nil {
+		return "", status, err
+	}
+	return parseTraceColo(string(body)), status, nil
+}
+
+// parseTraceColo extracts colo=XXX from a /cdn-cgi/trace body.
+func parseTraceColo(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "colo=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "colo="))
+		}
+	}
+	return ""
 }

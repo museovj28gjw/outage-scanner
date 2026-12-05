@@ -372,7 +372,11 @@ func main() {
 			}
 		}
 		fmt.Printf("mode=%s ports=%v workers=%d timeout=%s\n", mode, ports, cfg.workers, cfg.timeout)
-		check = tcpChecker(cfg.timeout)
+		if *cleanIPsFlag > 0 {
+			check = cleanChecker(cfg.timeout)
+		} else {
+			check = tcpChecker(cfg.timeout)
+		}
 	}
 
 	guardSize(len(jobs), cfg)
@@ -2574,6 +2578,7 @@ func (m *menuState) menuTCPScan() {
 		return
 	}
 	var ips []string
+	cleanChosen := which == 4
 	if which == 4 {
 		maxIPs := m.askInt("چند آی‌پی تمیز نمونه بردارم؟", 200, 1, 100000)
 		if m.eof {
@@ -2637,7 +2642,11 @@ func (m *menuState) menuTCPScan() {
 	fmt.Printf("%d IP × %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))
 	cfg := m.cfg
 	cfg.out = scanOutName("tcp", time.Now())
-	open, all, total := runJobs(jobs, cfg, tcpChecker(cfg.timeout))
+	check := tcpChecker(cfg.timeout)
+	if cleanChosen {
+		check = cleanChecker(cfg.timeout)
+	}
+	open, all, total := runJobs(jobs, cfg, check)
 	finish(open, all, total, cfg)
 }
 
