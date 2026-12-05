@@ -28,3 +28,16 @@ func TestReadHTTPBodyEvilHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestValidDomainPermissive(t *testing.T) {
+	for _, d := range []string{"example.com", "example.com.", "_dmarc.example.com", "xn--nxasmq6b.example"} {
+		if !validDomain(d) {
+			t.Fatalf("should accept %q", d)
+		}
+	}
+	for _, d := range []string{"http://example.com", "a..b", "exa mple.com", ""} {
+		if validDomain(d) {
+			t.Fatalf("should reject %q", d)
+		}
+	}
+}

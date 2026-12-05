@@ -226,6 +226,12 @@ func main() {
 	if cfg.vantage != "" && cfg.vantage != "iran" && cfg.vantage != "abroad" && cfg.vantage != "mobile" {
 		fatalf("bad -vantage %q: use iran, abroad or mobile", cfg.vantage)
 	}
+	for _, d := range []string{*dnsFlag, *dns2Flag, *sniFlag} {
+		if d != "" && !validDomain(d) {
+			fatalf("دامنه خراب است: %q (فقط اسم دامنه، بدون http:// و مسیر)", d)
+		}
+	}
+	*dnsFlag, *dns2Flag, *sniFlag = normalizeDomain(*dnsFlag), normalizeDomain(*dns2Flag), normalizeDomain(*sniFlag)
 
 	// Ports are parsed here (before the full-scan dispatch below):
 	// the full scan needs them too, and only when -ports was set
@@ -282,8 +288,9 @@ func main() {
 	if *resolversFlag != "" {
 		domain := *dnsFlag
 		if domain == "" {
-			// example.com has ONE stable A answer worldwide, so a
-			// mismatch against the control really means hijack.
+			// example.com answers are compared against the control
+			// resolvers (checked 2026-12-06: 8.8.8.8 and 1.1.1.1
+			// return the same set), so a mismatch means hijack.
 			// google.com answers vary by location and would cause
 			// false "hijacked" verdicts.
 			domain = "example.com"
@@ -921,12 +928,30 @@ type resolverSweepOptions struct {
 // IPs, and an optional second probe domain. It is the same code the
 // -resolvers flag uses — the menu calls it too, so a sweep behaves
 // identically from the menu and from the command line.
+// domainHasWildcard asks the control resolvers for a random
+// subdomain; if they answer, the domain itself has a wildcard and
+// the per-resolver wildcard probe must be skipped (no limitation:
+// the rest of the verdict logic still runs).
+func domainHasWildcard(domain string, controls []string, timeout time.Duration) bool {
+	for _, c := range controls {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		rep, err := queryDNSFull(c, randomLabel()+"."+domain, 1, false, timeout)
+		if err == nil && rep.rcode == 0 && len(rep.a) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func runResolverSweep(ips []string, opts resolverSweepOptions, cfg scanConfig) ([]Result, []Result, int) {
 	control := resolveControl(opts.domain, opts.controls, cfg.timeout)
 	if !control.ok {
 		fmt.Printf("warning: control resolvers %v did not answer — verdicts will be 'open-unverified'\n", opts.controls)
 	}
-	dc := deepDNSConfig{domain: opts.domain, qtypes: opts.qtypes, controls: opts.controls, timeout: cfg.timeout, tcp53: opts.tcp53}
+	dc := deepDNSConfig{domain: opts.domain, qtypes: opts.qtypes, controls: opts.controls, timeout: cfg.timeout, tcp53: opts.tcp53, skipWildcard: domainHasWildcard(opts.domain, opts.controls, cfg.timeout)}
 	jobs := make([]job, 0, len(ips))
 	for _, ip := range ips {
 		jobs = append(jobs, job{ip: ip, port: 53, domain: opts.domain})
@@ -960,6 +985,7 @@ func runResolverSweep(ips []string, opts resolverSweepOptions, cfg scanConfig) (
 		control2 := resolveControl(opts.dns2, opts.controls, cfg.timeout)
 		dc2 := dc
 		dc2.domain = opts.dns2
+		dc2.skipWildcard = domainHasWildcard(opts.dns2, opts.controls, cfg.timeout)
 		o2, a2 := runJobsCollect(jobs, cfg, dnsDeepChecker(dc2, control2))
 		printVerdicts(a2)
 		open = append(open, o2...)
@@ -1069,6 +1095,27 @@ func checkTCP(ip string, port int, timeout time.Duration) Result {
 	}
 	conn.Close()
 	return Result{IP: ip, Port: port, Open: true, LatencyMs: lat, Mode: "tcp"}
+}
+
+// normalizeDomain trims space and one trailing dot. validDomain is
+// deliberately permissive (underscores and punycode allowed) — it only
+// rejects input that would build a broken DNS packet: URL syntax,
+// empty/overlong labels, spaces.
+func normalizeDomain(d string) string {
+	return strings.TrimSuffix(strings.TrimSpace(d), ".")
+}
+
+func validDomain(d string) bool {
+	d = normalizeDomain(d)
+	if d == "" || len(d) > 253 || strings.ContainsAny(d, " /:\\?#@") {
+		return false
+	}
+	for _, label := range strings.Split(d, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+	}
+	return true
 }
 
 // buildDNSQuery builds a tiny DNS query packet for domain, type A.
@@ -1659,11 +1706,12 @@ func dedupStrings(in []string) []string {
 
 // deepDNSConfig holds the knobs for a deep resolver check.
 type deepDNSConfig struct {
-	domain   string
-	qtypes   []uint16
-	controls []string
-	timeout  time.Duration
-	tcp53    bool // also dial TCP/53 on the same resolver (same sweep, not a separate feature)
+	domain       string
+	qtypes       []uint16
+	controls     []string
+	timeout      time.Duration
+	tcp53        bool // also dial TCP/53 on the same resolver (same sweep, not a separate feature)
+	skipWildcard bool // test domain itself has a wildcard: probe would false-positive
 }
 
 // checkDNSDeep tests one resolver properly (PYDNS-style security check):
@@ -1718,9 +1766,11 @@ func checkDNSDeep(ip string, dc deepDNSConfig, control controlSet) Result {
 	}
 	// Wildcard probe: a random subdomain must NXDOMAIN. Any answer = hijack.
 	wildcard := false
-	wrep, werr := client.query(randomLabel()+"."+dc.domain, 1, false)
-	if werr == nil && wrep.rcode == 0 && len(wrep.a) > 0 {
-		wildcard = true
+	if !dc.skipWildcard {
+		wrep, werr := client.query(randomLabel()+"."+dc.domain, 1, false)
+		if werr == nil && wrep.rcode == 0 && len(wrep.a) > 0 {
+			wildcard = true
+		}
 	}
 	verdict, open := dnsVerdict(firstReply, true, control, wildcard)
 	// If the A query failed but another type answered, the resolver is
@@ -2097,11 +2147,22 @@ func dirExists(path string) bool {
 // ./data next to where the program runs; then the installed location;
 // otherwise fall back to "data" (and the first file read will say
 // plainly where it looked and how to fix it).
+// dirHasDataFiles: a stray empty ./data folder must not shadow the
+// installed/embedded data.
+func dirHasDataFiles(dir string) bool {
+	for _, name := range []string{"resolvers.txt", "iran-ranges.txt", "sni-candidates.txt"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveDataDir(explicit string, wasSet bool) string {
 	if wasSet {
 		return explicit
 	}
-	if dirExists("data") {
+	if dirHasDataFiles("data") {
 		return "data"
 	}
 	if dirExists(installedDataDir) {
@@ -2455,6 +2516,11 @@ func (m *menuState) menuResolverSweep() {
 	dns2 := m.askString("دامنه‌ی دوم (فیلترشده، خالی = رد شود)", "")
 	extra := m.askBool("DoT و DoH هم تست شود؟ (کندتر)", false)
 	if m.eof {
+		return
+	}
+	domain, dns2 = normalizeDomain(domain), normalizeDomain(dns2)
+	if !validDomain(domain) || (dns2 != "" && !validDomain(dns2)) {
+		fmt.Println(fa("دامنه خراب است؛ فقط اسم دامنه را بنویس."))
 		return
 	}
 	ips, bad, err := loadIPList(resFile)
