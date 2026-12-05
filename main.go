@@ -61,6 +61,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
@@ -159,6 +160,21 @@ func main() {
 	dns2Flag := flag.String("dns2", "", "second probe domain for resolver sweeps (accuracy: a resolver must answer both), e.g. cloudflare.com")
 	menuFlag := flag.Bool("menu", false, "interactive menu: the 3 scans from a numbered list, no other flags needed (also starts with no flags at all)")
 	flag.Parse()
+	if *workersFlag < 1 || *workersFlag > 20000 {
+		fatalf("-workers باید بین 1 و 20000 باشد")
+	}
+	if *timeoutFlag < 200*time.Millisecond || *timeoutFlag > 60*time.Second {
+		fatalf("-timeout باید بین 200ms و 60s باشد")
+	}
+	if *rateFlag < 0 || *rateFlag > 1000000 {
+		fatalf("-rate باید بین 0 و 1000000 باشد")
+	}
+	if *cleanIPsFlag < 0 || *cleanIPsFlag > 100000 {
+		fatalf("-clean-ips حداکثر 100000")
+	}
+	if *maxIPsFlag < 1 || *maxIPsFlag > 1000000 {
+		fatalf("-max-ips باید بین 1 و 1000000 باشد")
+	}
 
 	// -menu always opens the menu. With no flags at all the menu opens
 	// too — but only when stdin is a real terminal (typing the bare
@@ -217,6 +233,9 @@ func main() {
 	ports, err := parsePorts(*portsFlag)
 	if err != nil {
 		fatalf("bad -ports %q: %v", *portsFlag, err)
+	}
+	if *cleanIPsFlag > 0 && !setFlags["ports"] {
+		ports = []int{443} // trace verification only makes sense on 443
 	}
 
 	// --- full Iran scan (P0-A, v6): every usable IP in the ranges file.
@@ -282,6 +301,7 @@ func main() {
 		}
 		fmt.Printf("mode=dns-sweep file=%s resolvers=%d domain=%s qtypes=%s workers=%d timeout=%s rate=%d/s dot=%v doh=%v tcp53=%v\n",
 			*resolversFlag, len(ips), domain, *qtypesFlag, cfg.workers, cfg.timeout, cfg.rate, *dotFlag, *dohFlag, *tcp53Flag)
+		checkOutWritable(cfg)
 		guardSize(len(ips), cfg)
 		opts := resolverSweepOptions{
 			domain:   domain,
@@ -307,11 +327,15 @@ func main() {
 	var ips []string
 	switch {
 	case *cleanIPsFlag > 0:
-		ips, err = sampleCleanIPs(*cleanIPsFlag, *seedFlag)
+		usedSeed := *seedFlag
+		if usedSeed == 0 {
+			usedSeed = time.Now().UnixNano()
+		}
+		ips, err = sampleCleanIPs(*cleanIPsFlag, usedSeed)
 		if err != nil {
 			fatalf("cannot sample clean IPs: %v", err)
 		}
-		fmt.Printf("clean-ips=%d sampled across %d Cloudflare ranges (seed=%d)\n", len(ips), len(cloudflareCIDRs), *seedFlag)
+		fmt.Printf("clean-ips=%d sampled across %d Cloudflare ranges (seed=%d)\n", len(ips), len(cloudflareCIDRs), usedSeed)
 	case *rangesFlag != "":
 		ips, err = sampleRanges(*rangesFlag, *maxIPsFlag, *shuffleFlag)
 		if err != nil {
@@ -379,6 +403,7 @@ func main() {
 		}
 	}
 
+	checkOutWritable(cfg)
 	guardSize(len(jobs), cfg)
 	open, all, total := runJobs(jobs, cfg, check)
 	finish(open, all, total, cfg)
@@ -399,6 +424,21 @@ func guardSize(jobs int, cfg scanConfig) {
 	if jobs > 100000 {
 		fmt.Print(fa(fmt.Sprintf("هشدار: اسکن بزرگ — %d بررسی. کمی طول می‌کشد و ترافیک زیادی می‌سازد.\n", jobs)))
 	}
+}
+
+// checkOutWritable verifies the output path can be written BEFORE a
+// long scan, so results are not lost at the end.
+func checkOutWritable(cfg scanConfig) {
+	out := strings.TrimSuffix(strings.TrimSpace(cfg.out), ".json")
+	if out == "" {
+		out = "results"
+	}
+	f, err := os.OpenFile(out+".json", os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		fatalf("مسیر خروجی قابل نوشتن نیست: %v", err)
+	}
+	f.Close()
+	os.Remove(out + ".json")
 }
 
 // finish prints the short summary and saves two JSON files:
@@ -746,8 +786,8 @@ func parsePorts(s string) ([]int, error) {
 		if part == "" {
 			continue
 		}
-		var p int
-		if _, err := fmt.Sscanf(part, "%d", &p); err != nil {
+		p, err := strconv.Atoi(part)
+		if err != nil {
 			return nil, fmt.Errorf("bad port %q", part)
 		}
 		if p < 1 || p > 65535 {
@@ -769,7 +809,7 @@ func parsePorts(s string) ([]int, error) {
 // an optional rate limit, and progress lines. Returns the open results.
 func runJobs(jobs []job, cfg scanConfig, check checker) ([]Result, []Result, int) {
 	open, all := runJobsCollect(jobs, cfg, check)
-	return open, all, len(jobs)
+	return open, all, len(all)
 }
 
 // rateTicker returns a tick channel that fires cfg.rate times per second
@@ -786,6 +826,12 @@ func rateTicker(cfg scanConfig) (<-chan time.Time, func()) {
 // runJobsCollect is runJobs but also returns every result (open + closed),
 // so callers can print verdict statistics over all of them.
 func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Result) {
+	if cfg.workers < 1 {
+		cfg.workers = 1
+	}
+	raiseNofile(cfg.workers)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	jobsCh := make(chan job)
 	resultsCh := make(chan Result)
 
@@ -804,13 +850,21 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 	tick, stopTick := rateTicker(cfg)
 	go func() {
 		defer stopTick()
+		defer close(jobsCh)
 		for _, j := range jobs {
 			if tick != nil {
-				<-tick
+				select {
+				case <-tick:
+				case <-ctx.Done():
+					return
+				}
 			}
-			jobsCh <- j
+			select {
+			case jobsCh <- j:
+			case <-ctx.Done():
+				return
+			}
 		}
-		close(jobsCh)
 	}()
 
 	go func() {
@@ -830,6 +884,9 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		if total%1000 == 0 {
 			fmt.Printf("... checked %d/%d, %d open\n", total, len(jobs), len(open))
 		}
+	}
+	if ctx.Err() != nil {
+		fmt.Println(fa("قطع شد؛ نتیجه‌ی بخش انجام‌شده ذخیره می‌شود."))
 	}
 	return open, all
 }
@@ -1004,7 +1061,11 @@ func checkTCP(ip string, port int, timeout time.Duration) Result {
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, fmt.Sprint(port)), timeout)
 	lat := time.Since(start).Milliseconds()
 	if err != nil {
-		return Result{IP: ip, Port: port, Open: false, LatencyMs: lat, Mode: "tcp"}
+		r := Result{IP: ip, Port: port, Open: false, LatencyMs: lat, Mode: "tcp"}
+		if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+			r.Verdict = "local-error" // our socket limit, not the target
+		}
+		return r
 	}
 	conn.Close()
 	return Result{IP: ip, Port: port, Open: true, LatencyMs: lat, Mode: "tcp"}
@@ -1932,8 +1993,10 @@ func checkDoHHost(ip, host, domain string, qtypes []uint16, control controlSet, 
 
 // readHTTPBody reads one HTTP/1.1 response and returns its body + status.
 // Handles Content-Length and chunked bodies; anything else is read to EOF.
+const maxHTTPBody = 1 << 20 // 1 MiB cap: trace/DoH bodies are tiny
+
 func readHTTPBody(conn net.Conn) ([]byte, int, error) {
-	br := bufio.NewReader(conn)
+	br := bufio.NewReader(io.LimitReader(conn, maxHTTPBody+64*1024))
 	statusLine, err := br.ReadString('\n')
 	if err != nil {
 		return nil, 0, err
@@ -1973,7 +2036,10 @@ func readHTTPBody(conn net.Conn) ([]byte, int, error) {
 				return body, status, err
 			}
 			sizeLine = strings.TrimSpace(sizeLine)
-			n, err := strconv.ParseInt(sizeLine, 16, 64)
+			n, err := strconv.ParseInt(strings.Split(sizeLine, ";")[0], 16, 64)
+			if n < 0 || n > maxHTTPBody || int64(len(body))+n > maxHTTPBody {
+				return body, status, fmt.Errorf("HTTP chunk too large: %d", n)
+			}
 			if err != nil || n == 0 {
 				// Trailer + final CRLF; ignore errors here.
 				br.ReadString('\n')
@@ -1987,6 +2053,9 @@ func readHTTPBody(conn net.Conn) ([]byte, int, error) {
 			br.ReadString('\n') // trailing CRLF after the chunk
 		}
 	}
+	if length > maxHTTPBody {
+		return nil, status, fmt.Errorf("HTTP Content-Length too large: %d", length)
+	}
 	if length >= 0 {
 		body := make([]byte, length)
 		if _, err := io.ReadFull(br, body); err != nil {
@@ -1994,7 +2063,7 @@ func readHTTPBody(conn net.Conn) ([]byte, int, error) {
 		}
 		return body, status, nil
 	}
-	body, _ := io.ReadAll(br) // EOF/close: whatever we got is the body
+	body, _ := io.ReadAll(io.LimitReader(br, maxHTTPBody)) // EOF/close: whatever we got is the body
 	return body, status, nil
 }
 
@@ -2333,15 +2402,8 @@ func printLogo() {
 
 func runMenu(dataDir string) {
 	m := &menuState{reader: bufio.NewReader(os.Stdin), dataDir: dataDir}
-	// Ctrl+C exits the menu cleanly instead of dying mid-scan.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sigCh
-		fmt.Println(fa("\nخداحافظ."))
-		os.Exit(0)
-	}()
-	defer signal.Stop(sigCh)
+	// No menu-level Ctrl+C handler: scans handle it themselves and
+	// save partial results / checkpoints (runJobsCollect, runFullScan).
 
 	printLogo()
 	fmt.Println()
@@ -2349,7 +2411,7 @@ func runMenu(dataDir string) {
 
 	// No setup questions: the menu opens directly. The Iran/abroad
 	// question is asked only when a scan really needs it, and only once.
-	m.cfg = scanConfig{workers: 100, timeout: 2 * time.Second, out: "results", dataDir: dataDir}
+	m.cfg = scanConfig{workers: 100, timeout: 2 * time.Second, rate: 300, out: "results", dataDir: dataDir}
 
 	// The main menu: 3 features + exit. Nothing else.
 	for {
@@ -2397,7 +2459,7 @@ func (m *menuState) menuResolverSweep() {
 	}
 	ips, bad, err := loadIPList(resFile)
 	if err != nil {
-		fmt.Println(fileErrText(resFile, err))
+		fmt.Println(fa(fileErrText(resFile, err)))
 		return
 	}
 	if len(ips) == 0 {
@@ -2454,7 +2516,7 @@ func (m *menuState) menuSNIScan() {
 		sniFile := dataPath(m.dataDir, "sni-candidates.txt")
 		list, err := loadDomains(sniFile)
 		if err != nil {
-			fmt.Println(fileErrText(sniFile, err))
+			fmt.Println(fa(fileErrText(sniFile, err)))
 			return
 		}
 		snis = list
@@ -2506,7 +2568,7 @@ func (m *menuState) menuSNIScan() {
 		var err error
 		ips, err = sampleRanges(cdnFile, maxIPs, true)
 		if err != nil {
-			fmt.Println(fileErrText(cdnFile, err))
+			fmt.Println(fa(fileErrText(cdnFile, err)))
 			return
 		}
 	} else {
@@ -2602,7 +2664,7 @@ func (m *menuState) menuTCPScan() {
 		var err error
 		ips, err = sampleRanges(rangesFile, maxIPs, shuffle)
 		if err != nil {
-			fmt.Println(fileErrText(rangesFile, err))
+			fmt.Println(fa(fileErrText(rangesFile, err)))
 			return
 		}
 	} else {
@@ -2630,7 +2692,11 @@ func (m *menuState) menuTCPScan() {
 		fmt.Println(fa("هیچ IP هدفی نیست."))
 		return
 	}
-	if !m.sizeOK(len(ips) * len(ports)) {
+	checks := len(ips) * len(ports)
+	if cleanChosen {
+		checks *= 7 // each clean IP can make up to 7 connections
+	}
+	if !m.sizeOK(checks) {
 		return
 	}
 	jobs := make([]job, 0, len(ips)*len(ports))
@@ -2658,7 +2724,7 @@ func (m *menuState) menuFullScan() {
 	if !m.askView() {
 		return
 	}
-	fmt.Println(fullScanWarning)
+	fmt.Println(fa(fullScanWarning))
 	if !m.askBool("ادامه بدهم؟", false) {
 		return
 	}
@@ -2680,7 +2746,16 @@ func (m *menuState) menuFullScan() {
 	}
 	fmt.Printf("seed=%d\n", seed64)
 	cfg := m.cfg
-	cfg.out = scanOutName("full", time.Now())
+	if resume {
+		prefix := strings.TrimSuffix(strings.TrimSpace(m.askString("پیشوند اسکن قبلی (مثلاً results-full-20261206-101500)", "")), ".state.json")
+		if prefix == "" || m.eof {
+			fmt.Println(fa("پیشوند لازم است."))
+			return
+		}
+		cfg.out = prefix
+	} else {
+		cfg.out = scanOutName("full", time.Now())
+	}
 	stats, err := runFullScan(cfg, fullScanOptions{
 		RangesFile: dataPath(m.dataDir, "iran-ranges.txt"),
 		Seed:       seed64,

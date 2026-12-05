@@ -495,6 +495,9 @@ func dialTCPPrecise(ip string, port int, timeout time.Duration) (verdict string,
 	if errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
 		return "unreachable", latencyMs
 	}
+	if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) {
+		return "local-error", latencyMs
+	}
 	return "closed", latencyMs
 }
 
@@ -761,7 +764,7 @@ const fullScanWarning = `هشدار: این اسکن همه‌ی رنج‌های
 func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	var stats fullScanStats
 	if !opts.Confirmed {
-		fmt.Fprintln(os.Stderr, fullScanWarning)
+		fmt.Fprintln(os.Stderr, fa(fullScanWarning))
 		return stats, fmt.Errorf("اسکن کامل ایران بدون تأیید صریح انجام نمی‌شود: -all-ranges و -yes را با هم بده، یا در منو دو بار تأیید کن")
 	}
 
@@ -827,6 +830,13 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 		resuming = true
 	}
 
+	if !opts.Resume {
+		for _, p := range []string{statePath, jsonlPath} {
+			if _, err := os.Stat(p); err == nil {
+				return stats, fmt.Errorf("این نام قبلاً استفاده شده (%s)؛ -resume بده یا نام دیگری انتخاب کن", p)
+			}
+		}
+	}
 	raiseNofile(workers)
 
 	gen, err := newFullScanGenerator(rangesFile, "", cfg.dataDir, seed)
@@ -851,8 +861,8 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	fmt.Print(fa(fmt.Sprintf("اسکن کامل ایران: %d IP × %d پورت = %d بررسی\n", totalIPs, len(ports), totalChecks)))
 	fmt.Printf("seed=%d workers=%d rate=%d/s timeout=%s tls-verify=%v\n", seed, workers, rate, cfg.timeout, opts.TLSVerify)
 	if resuming {
-		fmt.Printf("ادامه از چک‌پوینت: index=%d checked=%d open=%d refused=%d\n",
-			resumeCP.Index, resumeCP.Checked, resumeCP.Open, resumeCP.Refused)
+		fmt.Print(fa(fmt.Sprintf("ادامه از چک‌پوینت: index=%d checked=%d open=%d refused=%d\n",
+			resumeCP.Index, resumeCP.Checked, resumeCP.Open, resumeCP.Refused)))
 	}
 	fmt.Print(fa(fmt.Sprintf("تخمین زمان: حدود %s (با نرخ %d بررسی در ثانیه)\n", formatFullScanDuration(est), rate)))
 	if opts.TLSVerify {
@@ -874,6 +884,14 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 		totalChecks: totalChecks,
 	}
 	if resuming {
+		if data, err := os.ReadFile(prefixPath); err == nil {
+			var old []prefixSummaryEntry
+			if json.Unmarshal(data, &old) == nil {
+				for _, e := range old {
+					prog.prefixes[e.Prefix] = &prefixCounts{Open: e.Open, Refused: e.Refused, Sampled: e.Sampled}
+				}
+			}
+		}
 		prog.checkpoint.Checked = resumeCP.Checked
 		prog.checkpoint.Open = resumeCP.Open
 		prog.checkpoint.Refused = resumeCP.Refused
@@ -885,9 +903,22 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	// checkpoint + prefix summary, flushes the JSONL, then exits.
 	// A periodic saver does the same every ~10s.
 	stopSaving := make(chan struct{})
+	var saveMu sync.Mutex
+	finished := false
 	saveNow := func() {
+		saveMu.Lock()
+		defer saveMu.Unlock()
 		cp, prefixes := prog.snapshot()
 		cp.Index = gen.Index()
+		if !finished {
+			// Generator index runs ahead of completed checks by up to
+			// workers+1024 queued jobs; back off so resume re-checks
+			// them instead of skipping.
+			cp.Index -= workers + 1024
+			if cp.Index < startIndex {
+				cp.Index = startIndex
+			}
+		}
 		_ = jw.Flush()
 		if err := saveFullScanCheckpoint(statePath, cp); err != nil {
 			fmt.Fprint(os.Stderr, fa(fmt.Sprintf("هشدار: نتوانستم چک‌پوینت را بنویسم: %v\n", err)))
@@ -938,9 +969,9 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 				if rateMeasured > 0 && totalChecks > cp.Checked {
 					eta = formatFullScanDuration(time.Duration(float64(totalChecks-cp.Checked)/rateMeasured) * time.Second)
 				}
-				fmt.Printf("... %d/%d بررسی (%.1f%%) — %d باز، %d refused — %.0f/s — مانده: %s\n",
+				fmt.Print(fa(fmt.Sprintf("... %d/%d بررسی (%.1f%%) — %d باز، %d refused — %.0f/s — مانده: %s\n",
 					cp.Checked, totalChecks, 100*float64(cp.Checked)/float64(totalChecks),
-					cp.Open, cp.Refused, rateMeasured, eta)
+					cp.Open, cp.Refused, rateMeasured, eta)))
 			case <-stopSaving:
 				return
 			}
@@ -1026,6 +1057,7 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	}
 	elapsed := time.Since(startedAt)
 	close(stopSaving)
+	finished = true
 	saveNow()
 	_ = jw.Close()
 
@@ -1039,9 +1071,9 @@ func runFullScan(cfg scanConfig, opts fullScanOptions) (fullScanStats, error) {
 	stats.Closed = cp.Checked - cp.Open - cp.Refused - cp.Timeout - cp.Unreachable
 	stats.Elapsed = elapsed
 	_ = prefixes
-	fmt.Printf("\nتمام شد: %d بررسی، %d باز، %d refused، %d timeout، %d unreachable، %d closed — در %s\n",
+	fmt.Print(fa(fmt.Sprintf("\nتمام شد: %d بررسی، %d باز، %d refused، %d timeout، %d unreachable، %d closed — در %s\n",
 		stats.Checked, stats.Open, stats.Refused, stats.Timeout, stats.Unreachable, stats.Closed,
-		formatFullScanDuration(elapsed))
+		formatFullScanDuration(elapsed))))
 	fmt.Print(fa(fmt.Sprintf("زنده‌ها در %s — خلاصه‌ی /24 در %s — چک‌پوینت در %s\n", jsonlPath, prefixPath, statePath)))
 	fmt.Println(fa("یادآوری: IPای که از بیرون جواب می‌دهد فقط «کاندید» است — اثبات نهایی دسترسی از داخل همان شبکه لازم است."))
 	return stats, nil

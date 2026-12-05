@@ -187,7 +187,7 @@ func frontCheck(conn *tls.Conn, host string, timeout time.Duration) (status int,
 	if _, err := conn.Write([]byte(req)); err != nil {
 		return 0, "", err
 	}
-	br := bufio.NewReader(conn)
+	br := bufio.NewReader(io.LimitReader(conn, maxHTTPBody+64*1024))
 	line, err := br.ReadString('\n')
 	if err != nil {
 		return 0, "", err

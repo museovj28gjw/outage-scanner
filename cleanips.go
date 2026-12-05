@@ -46,8 +46,8 @@ var cloudflareCIDRs = []string{
 // sample reproducible (same seed = same list); seed == 0 uses the
 // current time.
 func sampleCleanIPs(n int, seed int64) ([]string, error) {
-	if n <= 0 {
-		return nil, fmt.Errorf("clean-ips count must be positive, got %d", n)
+	if n <= 0 || n > 100000 {
+		return nil, fmt.Errorf("clean-ips count must be 1..100000, got %d", n)
 	}
 	if seed == 0 {
 		seed = time.Now().UnixNano()
@@ -128,12 +128,13 @@ func checkCleanIP(ip string, port int, timeout time.Duration) Result {
 	conn.Close()
 	// Stage 2: TLS + /cdn-cgi/trace, with SNI fallback like SenPai.
 	for _, sni := range cleanTraceSNIs {
+		probeStart := time.Now()
 		colo, status, err := cleanTraceProbe(ip, port, sni, timeout)
 		if err == nil && status >= 200 && status < 400 && colo != "" {
 			res.Open = true
 			res.Verdict = "clean"
 			res.Detail = "colo=" + colo + " sni=" + sni
-			res.LatencyMs = time.Since(start).Milliseconds()
+			res.LatencyMs = time.Since(probeStart).Milliseconds()
 			return res
 		}
 	}

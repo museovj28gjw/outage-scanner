@@ -22,7 +22,7 @@ func TestFaReshapeWordOrder(t *testing.T) {
 	got := faReshape("تست IP")
 	// RTL visual order: the Persian word sits on the right, the
 	// Latin run to its left, still readable as "IP".
-	if len([]rune(got)) < 3 || string([]rune(got)[1:3]) != "IP" {
+	if len([]rune(got)) < 3 || string([]rune(got)[0:3]) != "IP " {
 		t.Fatalf("تست IP -> %q (%U)", got, []rune(got))
 	}
 }
@@ -39,4 +39,37 @@ func TestFaReshapeZWNJBreaksJoining(t *testing.T) {
 			t.Fatalf("ZWNJ leaked into output: %U", got)
 		}
 	}
+}
+
+func TestFaReshapePersianDigitsAndMultiline(t *testing.T) {
+	if got := faReshape("از ۱۰ ثانیه"); !containsRunes(got, "۱۰") {
+		t.Fatalf("persian digits reversed: %q", got)
+	}
+	got := faReshape("سلام\nدنیا")
+	lines := 0
+	for _, r := range got {
+		if r == '\n' {
+			lines++
+		}
+		if r == 0 {
+			t.Fatalf("NUL in output: %U", []rune(got))
+		}
+	}
+	if lines != 1 {
+		t.Fatalf("multiline lost newline: %q", got)
+	}
+	if got := faReshape("شیء"); containsRunes(got, "\x00") {
+		t.Fatalf("hamza produced NUL: %U", []rune(got))
+	}
+}
+
+func containsRunes(s, sub string) bool {
+	return len(s) >= len(sub) && (func() bool {
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	})()
 }

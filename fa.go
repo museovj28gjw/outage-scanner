@@ -94,13 +94,19 @@ func faShapeRun(run []rune) string {
 		// Connects to next letter if this letter is dual-joining and
 		// the next rune is a letter directly adjacent.
 		nextJoin := faDualJoining(r) && i+1 < len(run) && faIsLetter(run[i+1])
+		pick := func(i int) rune {
+			if forms[i] == 0 {
+				return forms[0]
+			}
+			return forms[i]
+		}
 		switch {
 		case prevJoin && nextJoin:
-			shaped = append(shaped, forms[3]) // medial
+			shaped = append(shaped, pick(3)) // medial
 		case prevJoin:
-			shaped = append(shaped, forms[1]) // final
+			shaped = append(shaped, pick(1)) // final
 		case nextJoin:
-			shaped = append(shaped, forms[2]) // initial
+			shaped = append(shaped, pick(2)) // initial
 		default:
 			shaped = append(shaped, forms[0]) // isolated
 		}
@@ -129,6 +135,14 @@ func faMirror(r rune) rune {
 // faReshape converts logical-order text with Persian to visual order.
 // Latin/digit runs keep their internal order; run order is flipped.
 func faReshape(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, l := range lines {
+		lines[i] = faReshapeLine(l)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func faReshapeLine(s string) string {
 	runes := []rune(s)
 	hasFa := false
 	for _, r := range runes {
@@ -177,7 +191,24 @@ func faReshape(s string) string {
 			for j < len(runes) && !faIsLetter(runes[j]) && runes[j] != '‌' {
 				j++
 			}
-			runs = append(runs, run{false, runes[i:j]})
+			seg := runes[i:j]
+			lead := 0
+			for lead < len(seg) && seg[lead] == ' ' {
+				lead++
+			}
+			trail := len(seg)
+			for trail > lead && seg[trail-1] == ' ' {
+				trail--
+			}
+			if lead > 0 {
+				runs = append(runs, run{false, seg[:lead]})
+			}
+			if trail > lead {
+				runs = append(runs, run{false, seg[lead:trail]})
+			}
+			if trail < len(seg) {
+				runs = append(runs, run{false, seg[trail:]})
+			}
 			i = j
 		}
 	}
@@ -197,7 +228,8 @@ func faReshape(s string) string {
 }
 
 func faIsLatinDigit(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		(r >= '۰' && r <= '۹') || (r >= '٠' && r <= '٩')
 }
 
 // faNeedsReshape: Termux has no bidi/shaping. OUTAGE_FA_RESHAPE=1
