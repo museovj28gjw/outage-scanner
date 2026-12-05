@@ -24,6 +24,8 @@
 //  5. SNI list (-sni-list file): test many SNI names against target IPs.
 //  6. Ranges mode (-ranges file): sample IPs from a CIDR list file
 //     (data/iran-ranges.txt) — never scans the whole file by default.
+//     Clean IPs (-clean-ips N): sample N candidate Cloudflare IPs
+//     spread across all its official ranges (part of the IP test).
 //  7. Interactive menu: run with NO flags and answer the questions.
 //     The menu has exactly 3 items — IP, DNS, SNI — plus 0 to exit.
 //     No settings, no submenu, no setup questions up front; the
@@ -139,6 +141,7 @@ func main() {
 	yesFlag := flag.Bool("yes", false, "skip the confirmation for very large scans")
 	dataFlag := flag.String("data", "data", "directory with the data files (iran-ranges.txt, resolvers.txt, sni-candidates.txt)")
 	shuffleFlag := flag.Bool("shuffle", false, "shuffle sampled IPs from -ranges instead of taking them in order")
+	cleanIPsFlag := flag.Int("clean-ips", 0, "sample N candidate Cloudflare IPs spread across all its ranges (instead of -cidr/-ranges); combine with -seed for a reproducible list")
 	qtypesFlag := flag.String("qtypes", "A,AAAA", "DNS record types for deep checks, e.g. A,AAAA,TXT")
 	controlFlag := flag.String("control", "8.8.8.8,1.1.1.1", "trusted control resolvers for hijack comparison")
 	dotFlag := flag.Bool("dot", false, "also test DNS-over-TLS on port 853 (resolver sweeps only)")
@@ -303,6 +306,12 @@ func main() {
 	// --- build the target IP list (CIDR / ranges file) ---
 	var ips []string
 	switch {
+	case *cleanIPsFlag > 0:
+		ips, err = sampleCleanIPs(*cleanIPsFlag, *seedFlag)
+		if err != nil {
+			fatalf("cannot sample clean IPs: %v", err)
+		}
+		fmt.Printf("clean-ips=%d sampled across %d Cloudflare ranges (seed=%d)\n", len(ips), len(cloudflareCIDRs), *seedFlag)
 	case *rangesFlag != "":
 		ips, err = sampleRanges(*rangesFlag, *maxIPsFlag, *shuffleFlag)
 		if err != nil {
