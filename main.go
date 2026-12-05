@@ -2564,6 +2564,7 @@ func (m *menuState) menuTCPScan() {
 		"رنج‌های ایران — نمونه‌ای، نه همه‌ی کشور",
 		"CIDR دلخواه — یک رنج که خودم می‌دهم",
 		"رنج‌های ایران — اسکن کامل (همه، فقط از سرور خارج)",
+		"آی‌پی تمیز Cloudflare — نمونه از همه‌ی رنج‌هایش",
 	})
 	if which == 0 || m.eof {
 		return
@@ -2573,7 +2574,18 @@ func (m *menuState) menuTCPScan() {
 		return
 	}
 	var ips []string
-	if which == 1 {
+	if which == 4 {
+		maxIPs := m.askInt("چند آی‌پی تمیز نمونه بردارم؟", 200, 1, 100000)
+		if m.eof {
+			return
+		}
+		var err error
+		ips, err = sampleCleanIPs(maxIPs, 0)
+		if err != nil {
+			fmt.Println(err)
+			return
+		}
+	} else if which == 1 {
 		rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
 		fmt.Println("فایل ~۱۰٫۸ میلیون IP دارد. هیچ‌وقت همه را اسکن نمی‌کنیم؛")
 		fmt.Println("نمونه از هر دو سر هر رنج برداشته می‌شود.")
