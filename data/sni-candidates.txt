@@ -443,3 +443,24 @@ adliran.ir
 www.sanjesh.org
 www.medu.gov.ir
 www.ssaa.ir
+
+# --- PaaS / CDN relay SNIs (Railway, Gcore, Netlify) ---
+railway.app
+www.railway.app
+up.railway.app
+backboard.railway.app
+station.railway.com
+docs.railway.com
+gcore.com
+www.gcore.com
+gcorecdn.com
+api.gcore.com
+docs.gcore.com
+netlify.app
+app.netlify.com
+www.netlify.com
+api.netlify.com
+docs.netlify.com
+answers.netlify.com
+status.netlify.com
+netlifydns.com

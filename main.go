@@ -72,7 +72,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	mrand "math/rand"
 	"net"
 	"os"
 	"os/signal"
@@ -91,23 +90,25 @@ type Result struct {
 	Port      int      `json:"port"`
 	Open      bool     `json:"open"`
 	LatencyMs int64    `json:"latency_ms"`
-	Mode      string   `json:"mode"`              // "tcp", "dns" or "sni"
-	Detail    string   `json:"detail"`            // e.g. DNS answer count, TLS certificate name
-	Verdict   string   `json:"verdict,omitempty"` // v3: clean / hijacked / filtered / refused / timeout / ...
-	Answers   []string `json:"answers,omitempty"` // v3: DNS answer IPs (A + AAAA)
-	DNSSEC    bool     `json:"dnssec,omitempty"`  // v3: AD bit seen in the reply
-	EDNS      bool     `json:"edns,omitempty"`    // v3: OPT record seen in the reply
-	Tag       string   `json:"tag,omitempty"`     // v4: -tag label (where the scan ran from)
-	Vantage   string   `json:"vantage,omitempty"` // v6: iran | abroad | mobile (where the scan ran from)
-	TS        string   `json:"ts,omitempty"`      // v6: scan time, RFC3339 UTC
+	Mode      string   `json:"mode"`               // "tcp", "dns" or "sni"
+	Detail    string   `json:"detail"`             // e.g. DNS answer count, TLS certificate name
+	Verdict   string   `json:"verdict,omitempty"`  // v3: clean / hijacked / filtered / refused / timeout / ...
+	Answers   []string `json:"answers,omitempty"`  // v3: DNS answer IPs (A + AAAA)
+	DNSSEC    bool     `json:"dnssec,omitempty"`   // v3: AD bit seen in the reply
+	EDNS      bool     `json:"edns,omitempty"`     // v3: OPT record seen in the reply
+	Tag       string   `json:"tag,omitempty"`      // v4: -tag label (where the scan ran from)
+	Vantage   string   `json:"vantage,omitempty"`  // v6: iran | abroad | mobile (where the scan ran from)
+	TS        string   `json:"ts,omitempty"`       // v6: scan time, RFC3339 UTC
+	Provider  string   `json:"provider,omitempty"` // foreign-ranges section, e.g. Google / Gcore CDN
 }
 
 // job is one single check: an IP + port, plus the SNI/domain it needs.
 type job struct {
-	ip     string
-	port   int
-	sni    string // for SNI mode
-	domain string // for DNS mode
+	ip       string
+	port     int
+	sni      string // for SNI mode
+	domain   string // for DNS mode
+	provider string // foreign-ranges section name
 }
 
 // checker runs one job and returns its Result.
@@ -332,6 +333,7 @@ func main() {
 
 	// --- build the target IP list (CIDR / ranges file) ---
 	var ips []string
+	var providers map[string]string // set when -ranges is foreign-ranges.txt
 	switch {
 	case *cleanIPsFlag > 0:
 		usedSeed := *seedFlag
@@ -344,7 +346,18 @@ func main() {
 		}
 		fmt.Printf("clean-ips=%d sampled across %d Cloudflare ranges (seed=%d)\n", len(ips), len(cloudflareCIDRs), usedSeed)
 	case *rangesFlag != "":
-		ips, err = sampleRanges(*rangesFlag, *maxIPsFlag, *shuffleFlag)
+		if fileHasProviderSections(*rangesFlag) {
+			// foreign-ranges.txt: same rules as the menu — fair per
+			// provider, random hosts, and each result names its provider.
+			// Foreign IPs are for a server INSIDE Iran (the menu offers
+			// them only in the Iran view), so -vantage abroad is refused.
+			if cfg.vantage == "abroad" {
+				fatalf("رنج‌های خارج فقط برای سرور داخل ایران است (-vantage abroad با این فایل جور نیست)")
+			}
+			ips, providers, err = sampleForeignRanges(*rangesFlag, *maxIPsFlag)
+		} else {
+			ips, err = sampleRanges(*rangesFlag, *maxIPsFlag, *shuffleFlag)
+		}
 		if err != nil {
 			fatalf("cannot sample ranges file %q: %v", *rangesFlag, err)
 		}
@@ -399,7 +412,7 @@ func main() {
 		mode = "tcp"
 		for _, ip := range ips {
 			for _, p := range ports {
-				jobs = append(jobs, job{ip: ip, port: p})
+				jobs = append(jobs, job{ip: ip, port: p, provider: providers[ip]})
 			}
 		}
 		fmt.Printf("mode=%s ports=%v workers=%d timeout=%s\n", mode, ports, cfg.workers, cfg.timeout)
@@ -480,6 +493,11 @@ func finish(open, all []Result, total int, cfg scanConfig) {
 		}
 	}
 	fmt.Println(fa(fmt.Sprintf("\nتمام شد: %d بررسی، %d باز.", total, len(open))))
+	for _, r := range open {
+		if r.Provider != "" {
+			fmt.Println(fa(fmt.Sprintf("باز: %s:%d — مال %s (%d ms)", r.IP, r.Port, r.Provider, r.LatencyMs)))
+		}
+	}
 	out := cfg.out
 	if strings.TrimSpace(out) == "" {
 		out = "results"
@@ -593,116 +611,6 @@ func cidrIPs(cidr string, max int) ([]string, error) {
 		}
 		lo++
 		hi--
-	}
-	return out, nil
-}
-
-// sampleRanges reads a file of CIDRs (one per line, # = comment) and takes
-// at most maxIPs addresses from it, in file order unless shuffle is set.
-// The full Iran file holds ~10.8 million IPs — this never takes all of it.
-// sampleRanges takes up to maxIPs IPs from a file of CIDRs, STRATIFIED:
-// every range gets a fair share instead of the first ranges swallowing
-// the whole sample (v3 took IPs in file order, so a 1000-IP sample came
-// only from the first 2 of 1976 Iran ranges). cidrIPs is prefix-stable
-// (it walks lo,hi,lo+1,hi-1,...), so taking a larger n from a range
-// and skipping the first `taken` entries yields exactly the new IPs.
-func sampleRanges(path string, maxIPs int, shuffle bool) ([]string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	var cidrs []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if _, _, err := net.ParseCIDR(line); err != nil {
-			return nil, fmt.Errorf("bad CIDR %q in %s", line, path)
-		}
-		cidrs = append(cidrs, line)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	if maxIPs <= 0 {
-		return nil, fmt.Errorf("-max-ips must be positive")
-	}
-	if len(cidrs) == 0 {
-		return nil, fmt.Errorf("no CIDRs in %s", path)
-	}
-	// Per-range usable size (so we know which ranges still have IPs).
-	usable := make([]int, len(cidrs))
-	for i, c := range cidrs {
-		_, ipnet, _ := net.ParseCIDR(c)
-		ones, bits := ipnet.Mask.Size()
-		count := 1 << uint(bits-ones)
-		u := count
-		if count > 2 {
-			u -= 2 // skip network + broadcast
-		}
-		if u < 0 {
-			u = 0
-		}
-		usable[i] = u
-	}
-	// Pass 1: a fair quota from every range.
-	quota := maxIPs / len(cidrs)
-	if quota < 1 {
-		quota = 1
-	}
-	taken := make([]int, len(cidrs))
-	var out []string
-	for i, c := range cidrs {
-		if len(out) >= maxIPs {
-			break
-		}
-		n := quota
-		if n > usable[i] {
-			n = usable[i]
-		}
-		if n > maxIPs-len(out) {
-			n = maxIPs - len(out)
-		}
-		ips, err := cidrIPs(c, n)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ips...)
-		taken[i] = len(ips)
-	}
-	// Pass 2+: ranges with spare capacity give more, round-robin, until
-	// the sample is full or every range is exhausted.
-	for len(out) < maxIPs {
-		progress := false
-		for i, c := range cidrs {
-			if len(out) >= maxIPs {
-				break
-			}
-			if taken[i] >= usable[i] {
-				continue
-			}
-			extra := 1
-			if extra > maxIPs-len(out) {
-				extra = maxIPs - len(out)
-			}
-			ips, err := cidrIPs(c, taken[i]+extra)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, ips[taken[i]:]...)
-			taken[i] = len(ips)
-			progress = true
-		}
-		if !progress {
-			break
-		}
-	}
-	if shuffle {
-		mrand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	}
 	return out, nil
 }
@@ -886,7 +794,11 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		all = append(all, r)
 		if r.Open {
 			open = append(open, r)
-			fmt.Printf("OPEN  %s:%d  %dms  [%s] %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, r.Detail)
+			prov := ""
+			if r.Provider != "" {
+				prov = " {" + r.Provider + "}"
+			}
+			fmt.Printf("OPEN  %s:%d  %dms  [%s]%s %s\n", r.IP, r.Port, r.LatencyMs, r.Mode, prov, r.Detail)
 		}
 		if total%1000 == 0 {
 			fmt.Printf("... checked %d/%d, %d open\n", total, len(jobs), len(open))
@@ -1071,7 +983,7 @@ func printFastest(open []Result, n int) {
 // ---------------------------------------------------------------------------
 
 func tcpChecker(timeout time.Duration) checker {
-	return func(j job) Result { return checkTCP(j.ip, j.port, timeout) }
+	return func(j job) Result { r := checkTCP(j.ip, j.port, timeout); r.Provider = j.provider; return r }
 }
 
 func dnsChecker(timeout time.Duration) checker {
@@ -2692,12 +2604,19 @@ func (m *menuState) menuSNIScan() {
 func (m *menuState) menuTCPScan() {
 	fmt.Println()
 	fmt.Println(fa("--- تست IP ---"))
-	which := m.askChoice("کدام رنج؟", []string{
+	if !m.askView() {
+		return
+	}
+	options := []string{
 		"رنج‌های ایران — نمونه‌ای، نه همه‌ی کشور",
 		"CIDR دلخواه — یک رنج که خودم می‌دهم",
 		"رنج‌های ایران — اسکن کامل (همه، فقط از سرور خارج)",
 		"آی‌پی تمیز Cloudflare — نمونه از همه‌ی رنج‌هایش",
-	})
+	}
+	if m.inIran {
+		options = append(options, "IPهای خارج")
+	}
+	which := m.askChoice("کدام رنج؟", options)
 	if which == 0 || m.eof {
 		return
 	}
@@ -2706,6 +2625,7 @@ func (m *menuState) menuTCPScan() {
 		return
 	}
 	var ips []string
+	var providers map[string]string
 	cleanChosen := which == 4
 	if which == 4 {
 		maxIPs := m.askInt("چند آی‌پی تمیز نمونه بردارم؟", 200, 1, 100000)
@@ -2718,12 +2638,31 @@ func (m *menuState) menuTCPScan() {
 			fmt.Println(err)
 			return
 		}
+	} else if which == 5 {
+		rangesFile := dataPath(m.dataDir, "foreign-ranges.txt")
+		fmt.Println(fa("رنج‌های مهم خارج: گوگل، کلادفلر، آمازون، مایکروسافت، متا، CDNها، ابرها و سرویس‌های بزرگ."))
+		fmt.Println(fa("از هر سرویس‌دهنده سهم مساوی و تصادفی برداشته می‌شود؛ در نتیجه می‌گوید IP باز مال کدام سرویس است."))
+		if note := foreignRangesAgeNote(rangesFile, time.Now()); note != "" {
+			fmt.Println(fa(note))
+		}
+		maxIPs := m.askInt("چند IP نمونه بردارم؟", 5000, 1, 100000)
+		if m.eof {
+			return
+		}
+		var err error
+		ips, providers, err = sampleForeignRanges(rangesFile, maxIPs)
+		if err != nil {
+			fmt.Println(fa(fileErrText(rangesFile, err)))
+			return
+		}
 	} else if which == 1 {
 		rangesFile := dataPath(m.dataDir, "iran-ranges.txt")
 		fmt.Println(fa("فایل ~۱۰٫۸ میلیون IP دارد. هیچ‌وقت همه را اسکن نمی‌کنیم؛"))
-		fmt.Println(fa("نمونه از هر دو سر هر رنج برداشته می‌شود."))
+		fmt.Println(fa("از هر رنج سهم مساوی برداشته می‌شود."))
 		maxIPs := m.askInt("چند IP نمونه بردارم؟", 1000, 1, 100000)
-		shuffle := m.askBool("نمونه قاطی شود؟", false)
+		// Default yes: random hosts. "No" takes only the two ends of
+		// each range (.1 / .254), which are mostly routers/gateways.
+		shuffle := m.askBool("آی‌پی‌ها تصادفی انتخاب شوند؟ (خیر = فقط دو سر هر رنج)", true)
 		if m.eof {
 			return
 		}
@@ -2768,7 +2707,7 @@ func (m *menuState) menuTCPScan() {
 	jobs := make([]job, 0, len(ips)*len(ports))
 	for _, ip := range ips {
 		for _, p := range ports {
-			jobs = append(jobs, job{ip: ip, port: p})
+			jobs = append(jobs, job{ip: ip, port: p, provider: providers[ip]})
 		}
 	}
 	fmt.Print(fa(fmt.Sprintf("%d IP × %d پورت = %d بررسی.\n", len(ips), len(ports), len(jobs))))
@@ -2780,6 +2719,51 @@ func (m *menuState) menuTCPScan() {
 	}
 	open, all, total := runJobs(jobs, cfg, check)
 	finish(open, all, total, cfg)
+	// A TCP-open foreign IP is not yet a usable relay. Only the (few)
+	// open hits on 443 get the SNI check — the sweep itself stays fast.
+	if providers != nil && !cleanChosen {
+		m.chainOpenToSNI(open, cfg)
+	}
+}
+
+// chainOpenToSNI offers the staged SNI check on the open port-443 IPs
+// of a foreign TCP scan (feature 3 reused, not a new feature). It only
+// touches the open hits, so it adds seconds, not minutes.
+func (m *menuState) chainOpenToSNI(open []Result, cfg scanConfig) {
+	var hits []Result
+	for _, r := range open {
+		if r.Port == 443 {
+			hits = append(hits, r)
+		}
+	}
+	if len(hits) == 0 || m.eof {
+		return
+	}
+	fmt.Print(fa(fmt.Sprintf("%d IP روی 443 باز است. باز بودن TCP یعنی هنوز رله‌ی قابل استفاده نیست.\n", len(hits))))
+	if !m.askBool("روی همین IPهای باز، اسکن SNI هم انجام شود؟", false) || m.eof {
+		return
+	}
+	sni := strings.ToLower(m.askString("نام SNI", "www.google.com"))
+	if m.eof {
+		return
+	}
+	if !validDomain(sni) || !strings.Contains(sni, ".") {
+		fmt.Print(fa(fmt.Sprintf("نام SNI درست نیست: %q\n", sni)))
+		return
+	}
+	jobs := make([]job, 0, len(hits))
+	for _, r := range hits {
+		jobs = append(jobs, job{ip: r.IP, port: 443, sni: sni, provider: r.Provider})
+	}
+	c := cfg
+	c.out = scanOutName("sni", time.Now())
+	sniCheck := sniStagedChecker(c.timeout, "", "")
+	o, a, t := runJobs(jobs, c, func(j job) Result {
+		r := sniCheck(j)
+		r.Provider = j.provider
+		return r
+	})
+	finish(o, a, t, c)
 }
 
 // menuFullScan: the full Iran scan from the menu (P0-A). Asks the view
@@ -2788,6 +2772,14 @@ func (m *menuState) menuTCPScan() {
 // saves the checkpoint on Ctrl+C; -resume continues it later.
 func (m *menuState) menuFullScan() {
 	if !m.askView() {
+		return
+	}
+	// The full Iran scan is only for a server OUTSIDE Iran (the menu text
+	// says so). From inside Iran it would be a ~10.8M-IP local sweep at
+	// 500/s — useless for the outage question and heavy on a phone's
+	// battery, data and NAT table — so it is refused, not just warned.
+	if m.inIran {
+		fmt.Println(fa("اسکن کامل فقط از سرور خارج از ایران است. از داخل ایران، «رنج‌های ایران — نمونه‌ای» را بزن."))
 		return
 	}
 	fmt.Println(fa(fullScanWarning))

@@ -824,9 +824,25 @@ func TestResolveDataDir(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(work, "data"), 0755); err != nil {
 			t.Fatal(err)
 		}
+		// dirHasDataFiles needs a real data file inside: an EMPTY ./data
+		// must not shadow the installed data (see the next subtest).
+		if err := os.WriteFile(filepath.Join(work, "data", "resolvers.txt"), []byte("1.1.1.1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
 		t.Chdir(work)
 		if d := resolveDataDir("data", false); d != "data" {
 			t.Fatalf("./data present: got %q, want %q", d, "data")
+		}
+	})
+
+	t.Run("empty local data does not shadow installed", func(t *testing.T) {
+		work := t.TempDir()
+		if err := os.Mkdir(filepath.Join(work, "data"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(work)
+		if d := resolveDataDir("data", false); d != installedDataDir {
+			t.Fatalf("empty ./data: got %q, want installed %q", d, installedDataDir)
 		}
 	})
 

@@ -18,6 +18,7 @@ func TestEmbedList(t *testing.T) {
 	}
 	want := []string{
 		"iran-ranges.txt",
+		"foreign-ranges.txt",
 		"resolvers.txt",
 		"resolvers-private.txt",
 		"sni-candidates.txt",

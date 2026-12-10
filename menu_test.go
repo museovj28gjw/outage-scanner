@@ -121,3 +121,25 @@ func TestInstallScriptStartsMenu(t *testing.T) {
 		t.Fatal("install.sh must leave the temp dir before starting the menu")
 	}
 }
+
+// The full Iran scan is for a server OUTSIDE Iran. From the Iran view
+// the menu must refuse BEFORE asking anything (no warning/yes prompt,
+// so nothing can start): with no input left, a prompt would hit EOF.
+func TestMenuFullScanRefusedInIranView(t *testing.T) {
+	m := newTestMenu("")
+	m.viewSet, m.inIran = true, true
+	m.menuFullScan()
+	if m.eof {
+		t.Fatal("the full scan asked a question in the Iran view — it must refuse first")
+	}
+}
+
+// In the abroad view the full scan does go on to ask for confirmation.
+func TestMenuFullScanAsksConfirmationAbroad(t *testing.T) {
+	m := newTestMenu("")
+	m.viewSet, m.inIran = true, false
+	m.menuFullScan()
+	if !m.eof {
+		t.Fatal("abroad view should reach the confirmation question")
+	}
+}
