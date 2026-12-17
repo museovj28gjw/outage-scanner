@@ -329,7 +329,7 @@ func TestClassifyReplyTable(t *testing.T) {
 		if got.Class != c.class || got.Reason != c.reason {
 			t.Errorf("%s: %q/%q, want %q/%q", c.name, got.Class, got.Reason, c.class, c.reason)
 		}
-		if got.Direction != "reply-path-only" || got.Query != ". DNSKEY DO=1" {
+		if got.Direction != "reply-path-only" || got.Query != ". DNSKEY DO=1 AD=1" {
 			t.Errorf("%s: direction/query missing: %+v", c.name, got)
 		}
 	}

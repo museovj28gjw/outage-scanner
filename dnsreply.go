@@ -31,7 +31,7 @@ const replyLargeBytes = 1232
 
 var replyLadder = []int{4096, 1232, 512}
 
-const replyQueryName = ". DNSKEY DO=1"
+const replyQueryName = ". DNSKEY DO=1 AD=1"
 
 // ReplySize is the per-resolver result.
 type ReplySize struct {
@@ -103,7 +103,7 @@ func replyProbeStep(ip string, buf int, timeout time.Duration) replyStep {
 		return st
 	}
 	defer client.close()
-	q := buildDNSQueryTypeEDNS(".", 48, true, buf)
+	q := buildReplyProbeQuery(buf)
 	_, qn, _ := readDNSName(q, 12)
 	qEnd := qn + 4
 	client.conn.SetDeadline(time.Now().Add(timeout))
@@ -155,6 +155,16 @@ func replyProbeStep(ip string, buf int, timeout time.Duration) replyStep {
 		st.kind, st.size, st.tc = "valid", n, r[2]&0x02 != 0
 		return st
 	}
+}
+
+// buildReplyProbeQuery sets AD for the reply-size probe only. Ordinary DNS
+// queries keep the builder's RD-only flags. Without AD, public resolvers
+// answer root DNSKEY with 936B (small-only); with RD+AD, 1404B (large-ok),
+// measured 2026-12-17 on Sweden server against 5 public resolvers.
+func buildReplyProbeQuery(buf int) []byte {
+	q := buildDNSQueryTypeEDNS(".", 48, true, buf)
+	q[3] |= 0x20 // AD
+	return q
 }
 
 // replyProbe runs the descending ladder for one resolver (≤3 queries).

@@ -322,6 +322,9 @@ func main() {
 			// false "hijacked" verdicts.
 			domain = "example.com"
 		}
+		if domain != "example.com" {
+			fmt.Printf("\n⚠️ هشدار مهم: پاسخ‌های %s ممکن است بسته به موقعیت جغرافیایی یا CDN متفاوت باشند؛ نتیجهٔ hijacked ممکن است نادرست باشد.\n\n", domain)
+		}
 		qtypes, err := parseQtypes(*qtypesFlag)
 		if err != nil {
 			fatalf("bad -qtypes: %v", err)
@@ -1669,6 +1672,10 @@ func checkDNSDeep(ip string, dc deepDNSConfig, control controlSet) Result {
 	base.Open = open
 	base.Verdict = verdict
 	base.Detail = fmt.Sprintf("domain=%s rcode=%s answers=%d verdict=%s", dc.domain, dnsRcodeName(firstReply.rcode), len(allAnswers), verdict)
+	if verdict == "hijacked" {
+		controlIPs := append(append([]string(nil), control.a...), control.aaaa...)
+		base.Detail += fmt.Sprintf(" answer_ips=%v control_ips=%v", diagnosticIPs(allAnswers), diagnosticIPs(controlIPs))
+	}
 	if verdict == "hijacked" && isPrivateAnswer(allAnswers) {
 		base.Detail += " private-answer"
 	}
@@ -2355,7 +2362,7 @@ func paint(style, s string) string {
 
 // printLogo prints the red GABRIEL logo and the tool name under it.
 // appVersion is shown in the menu banner.
-const appVersion = "v7.2"
+const appVersion = "v7.2.1"
 
 func printLogo() {
 	fmt.Println()
