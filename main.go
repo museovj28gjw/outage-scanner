@@ -2378,10 +2378,6 @@ func runMenu(dataDir string) {
 	// No menu-level Ctrl+C handler: scans handle it themselves and
 	// save partial results / checkpoints (runJobsCollect, runFullScan).
 
-	printLogo()
-	fmt.Println()
-	fmt.Println(paint("33", fa("هشدار: فقط رنج مجاز را اسکن کن.")))
-
 	// No setup questions: the menu opens directly. The Iran/abroad
 	// question is asked only when a scan really needs it, and only once.
 	lim := currentLimits()
@@ -2392,9 +2388,13 @@ func runMenu(dataDir string) {
 	if runTUI(m) {
 		return
 	}
+	// Numbered fallback only: logo + warning here, never before the TUI.
+	printLogo()
+	fmt.Println()
+	fmt.Println(paint("33", fa("هشدار: فقط رنج مجاز را اسکن کن.")))
 	for {
 		choice := m.pick("منوی اصلی", "خروج", []string{
-			"پیدا کردن سوراخ‌های باز (خودکار)",
+			"اسکن خودکار",
 			"تست IP (TCP)",
 			"تست DNS ریزالورها",
 			"اسکن SNI",
@@ -2406,7 +2406,7 @@ func runMenu(dataDir string) {
 		resetInterrupted() // a Ctrl+C in the last scan must not block the next one
 		switch choice {
 		case 1:
-			m.menuAutoHole()
+			m.menuAutoScan()
 		case 2:
 			m.menuTCPScan()
 		case 3:
@@ -2420,11 +2420,11 @@ func runMenu(dataDir string) {
 	}
 }
 
-// menuAutoHole is the numbered-menu twin of the TUI primary action:
+// menuAutoScan is the numbered-menu twin of the TUI primary action:
 // sample clean IPs, staged clean checker, finish(). No new scan code.
-func (m *menuState) menuAutoHole() {
+func (m *menuState) menuAutoScan() {
 	fmt.Println()
-	fmt.Println(fa("--- پیدا کردن سوراخ‌های باز ---"))
+	fmt.Println(fa("--- اسکن خودکار ---"))
 	maxIPs := m.askInt("چند IP نمونه بردارم؟", 200, 1, 100000)
 	if m.eof {
 		return

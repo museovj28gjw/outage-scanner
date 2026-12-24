@@ -73,3 +73,26 @@ func containsRunes(s, sub string) bool {
 		return false
 	})()
 }
+
+func TestFaToggle(t *testing.T) {
+	t.Setenv("TERMUX_VERSION", "1")
+	t.Setenv("SHAHRAH_FA", "raw")
+	if faNeedsReshape() {
+		t.Fatal("SHAHRAH_FA=raw must disable shaping even on Termux")
+	}
+	t.Setenv("SHAHRAH_FA", "shaped")
+	if !faNeedsReshape() {
+		t.Fatal("SHAHRAH_FA=shaped must enable shaping")
+	}
+	t.Setenv("SHAHRAH_FA", "auto")
+	if !faNeedsReshape() {
+		t.Fatal("auto on Termux must shape")
+	}
+	t.Setenv("TERMUX_VERSION", "")
+	t.Setenv("PREFIX", "")
+	t.Setenv("HOME", "/root")
+	t.Setenv("OUTAGE_FA_RESHAPE", "")
+	if faNeedsReshape() {
+		t.Fatal("auto off Termux must stay raw")
+	}
+}

@@ -36,7 +36,7 @@ const appVersion = brandVersion
 const (
 	brandName     = "شاهراه آزاد"
 	brandVersion  = "v8.0.0"
-	brandTagline  = "اسکنر سوراخ‌های باز"
+	brandTagline  = "اسکنر شبکه"
 	brandChannel  = "https://t.me/ShahrahAzad"
 	brandChannelT = "کانال: " + brandChannel
 )
@@ -155,6 +155,15 @@ type ttyState struct {
 	flSaved bool
 }
 
+// rawSupported: linux and android (Termux) share the kernel termios
+// ioctl interface. GOOS=android must NOT fall back to the numbered menu.
+func rawSupported(goos, goarch string) bool {
+	if goos != "linux" && goos != "android" {
+		return false
+	}
+	return goarch == "amd64" || goarch == "arm64"
+}
+
 // enterRaw switches fd (usually os.Stdin) to non-canonical, no-echo,
 // no-signal mode. If the state is already active, it simply re-applies
 // raw mode without clobbering the saved original (savedOnce behavior).
@@ -162,11 +171,8 @@ func (st *ttyState) enterRaw() error {
 	if st == nil {
 		return fmt.Errorf("nil tty state")
 	}
-	if runtime.GOOS != "linux" {
-		return fmt.Errorf("raw terminal unsupported on %s", runtime.GOOS)
-	}
-	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
-		return fmt.Errorf("raw terminal unsupported on %s", runtime.GOARCH)
+	if !rawSupported(runtime.GOOS, runtime.GOARCH) {
+		return fmt.Errorf("raw terminal unsupported on %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	if !st.active {
 		if err := ioctlTermios(st.fd, ioctlTCGETS, &st.saved); err != nil {
@@ -448,7 +454,7 @@ type homeItem struct {
 // homeItems is the single source of truth for the home menu.
 func homeItems() []homeItem {
 	return []homeItem{
-		{num: '1', label: "پیدا کردن سوراخ‌های باز", note: "خودکار — همین را بزن", edge: uiGreen, hot: true},
+		{num: '1', label: "اسکن خودکار", note: "همین را بزن", edge: uiGreen, hot: true},
 		{num: '2', label: "تست IP (TCP)", note: "رنج ایران یا CIDR دلخواه"},
 		{num: '3', label: "تست DNS ریزالورها", note: "سلامت و فیلترینگ"},
 		{num: '4', label: "اسکن SNI", note: "نفوذ با نام دامنه"},
@@ -576,13 +582,14 @@ func renderHome(h homeModel, width, height int, p palette) []string {
 			label = p.S(labelStyle, label)
 		}
 		line += label
-		if it.note != "" && width >= 40 {
+		if it.note != "" && width >= 56 {
 			line += p.S(uiDim, "  —  "+fa(it.note))
 		}
 		L = append(L, clip(line, width))
 	}
 
 	L = append(L, "")
+	L = append(L, "  "+p.S(uiYellow, clipPlain(fa("فقط رنج مجاز را اسکن کن."), width-4)))
 	L = append(L, p.S(uiDim, clipPlain(fa("↑↓ حرکت · Enter انتخاب · عدد مستقیم · q/Esc خروج"), width-4)))
 	L = append(L, p.S(uiDim, "  "+hr(width-4)))
 	// One copy-ready plain URL line: label + URL on the same line.
@@ -724,7 +731,7 @@ func renderScan(s scanModel, width, height int, p palette) []string {
 	// latest finds
 	L = append(L, p.S(uiDim, "  "+hr(width-4)))
 	if len(s.Finds) == 0 {
-		L = append(L, "  "+p.S(uiDim, fa("هنوز سوراخی پیدا نشده…")))
+		L = append(L, "  "+p.S(uiDim, fa("هنوز نتیجه‌ای پیدا نشده…")))
 	} else {
 		L = append(L, "  "+p.S(uiGreen, fa("آخرین‌ها:")))
 		for i, f := range s.Finds {
@@ -808,7 +815,7 @@ func renderResults(rs resultsModel, width, height int, p palette) []string {
 	L = append(L, "")
 
 	if len(rs.Rows) == 0 {
-		L = append(L, "  "+p.S(uiYellow, clipPlain(fa("هیچ سوراخ بازی پیدا نشد."), width-4)))
+		L = append(L, "  "+p.S(uiYellow, clipPlain(fa("هیچ نتیجه‌ای پیدا نشد."), width-4)))
 		L = append(L, "  "+p.S(uiDim, clipPlain(fa("رنج یا زمان را بازتر کن."), width-4)))
 	} else {
 		L = append(L, "  "+p.S(uiGreen, fa("لیست آماده‌ی کپی:")))
@@ -1529,7 +1536,7 @@ func runTUI(m *menuState) bool {
 		w, h = 80, 24
 	}
 	// Minimum sane area: below this the numbered menu is better.
-	if w < 32 || h < 12 {
+	if w < 24 || h < 8 {
 		return false
 	}
 
@@ -1644,7 +1651,7 @@ func handleHomeChoice(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPu
 		m.eof = true
 		return true
 	case 1:
-		runLiveAutoHole(m, tty, screen, pump)
+		runLiveAutoScan(m, tty, screen, pump)
 	case 2:
 		runLiveWrap(m, tty, screen, pump, "تست IP (TCP)", func() { m.menuTCPScan() })
 	case 3:
@@ -1687,10 +1694,10 @@ func runLiveWrap(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPump, t
 // Auto-hole entry: ONE action that finds open holes.
 // ---------------------------------------------------------------------------
 
-// runLiveAutoHole is the primary action. It installs engine hooks so the
+// runLiveAutoScan is the primary action. It installs engine hooks so the
 // live screen receives progress, then runs the clean-IP scan in a worker
 // goroutine while the UI loop pumps keys (shared pump).
-func runLiveAutoHole(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPump) {
+func runLiveAutoScan(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPump) {
 	cfg := m.cfg
 	maxIPs := 200
 	ips, err := sampleCleanIPs(maxIPs, 0)
@@ -1713,7 +1720,7 @@ func runLiveAutoHole(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPum
 	findCh := make(chan string, 64)
 	warnCh := make(chan string, 16)
 	gUI.mu.Lock()
-	gUI.model = scanModel{Title: "پیدا کردن سوراخ‌های باز", Total: len(jobs)}
+	gUI.model = scanModel{Title: "اسکن خودکار", Total: len(jobs)}
 	gUI.mu.Unlock()
 	atomic.StoreInt32(&gUI.paused, 0)
 	atomic.StoreInt32(&gUI.stopping, 0)
@@ -1811,7 +1818,7 @@ scanLoop:
 	screen.clear()
 
 	rs := resultsModel{
-		Title:  "نتیجه‌ی سوراخ‌های باز",
+		Title:  "نتیجه اسکن خودکار",
 		Total:  d.total,
 		Open:   len(d.open),
 		Interr: wasInterrupted(),

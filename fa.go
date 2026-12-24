@@ -235,9 +235,18 @@ func faIsLatinDigit(r rune) bool {
 		(r >= '۰' && r <= '۹') || (r >= '٠' && r <= '٩')
 }
 
-// faNeedsReshape: Termux has no bidi/shaping. OUTAGE_FA_RESHAPE=1
-// forces it on (testing), =0 forces it off.
+// faNeedsReshape: Termux has no bidi/shaping, so Persian must be
+// shaped to presentation forms + visual order there; raw logical
+// Persian renders disconnected/reversed in Termux. SHAHRAH_FA=raw
+// forces raw, =shaped forces shaping, =auto (default) shapes only on
+// Termux. Legacy OUTAGE_FA_RESHAPE=1/0 still works; SHAHRAH_FA wins.
 func faNeedsReshape() bool {
+	switch os.Getenv("SHAHRAH_FA") {
+	case "raw":
+		return false
+	case "shaped":
+		return true
+	}
 	switch os.Getenv("OUTAGE_FA_RESHAPE") {
 	case "1":
 		return true

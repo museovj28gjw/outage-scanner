@@ -127,7 +127,7 @@ func TestRenderHomeHasBranding(t *testing.T) {
 	if !strings.Contains(joined, "https://t.me/ShahrahAzad") {
 		t.Errorf("channel missing:\n%s", joined)
 	}
-	if !strings.Contains(joined, "پیدا کردن سوراخ‌های باز") {
+	if !strings.Contains(joined, "اسکن خودکار") {
 		t.Errorf("primary action missing:\n%s", joined)
 	}
 }
@@ -199,7 +199,7 @@ func TestScanAddWarnCap(t *testing.T) {
 func TestRenderScanShowsNumbers(t *testing.T) {
 	p := palette{on: false}
 	m := scanModel{
-		Title: "پیدا کردن سوراخ‌های باز",
+		Title: "اسکن خودکار",
 		Snap: scanSnap{
 			Total: 1000, Done: 250, Open: 4,
 			Pct: 25, Speed: 12, ETA: "1 دقیقه",
@@ -236,7 +236,7 @@ func TestRenderResultsNoFinds(t *testing.T) {
 	p := palette{on: false}
 	lines := renderResults(resultsModel{Title: "r", Total: 10, Open: 0}, 60, 20, p)
 	joined := strings.Join(lines, "\n")
-	if !strings.Contains(joined, "هیچ سوراخ بازی پیدا نشد") {
+	if !strings.Contains(joined, "هیچ نتیجه‌ای پیدا نشد") {
 		t.Errorf("expected empty-finds notice:\n%s", joined)
 	}
 }
@@ -479,4 +479,21 @@ func TestPump_DisableNoSteal(t *testing.T) {
 		t.Fatal("timeout after re-enable")
 	}
 	w.Close()
+}
+
+func TestRawSupportedAndroid(t *testing.T) {
+	for _, c := range []struct {
+		goos, goarch string
+		want         bool
+	}{
+		{"android", "arm64", true},
+		{"linux", "arm64", true},
+		{"linux", "amd64", true},
+		{"darwin", "arm64", false},
+		{"android", "386", false},
+	} {
+		if got := rawSupported(c.goos, c.goarch); got != c.want {
+			t.Fatalf("rawSupported(%s,%s)=%v want %v", c.goos, c.goarch, got, c.want)
+		}
+	}
 }
