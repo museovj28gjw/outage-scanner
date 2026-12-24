@@ -107,11 +107,11 @@ func TestIsDigitRune(t *testing.T) {
 
 func TestHomeMoveWraps(t *testing.T) {
 	h := homeModel{}
-	h.move(-1, 5)
-	if h.cursor != 4 {
+	h.move(-1, 4)
+	if h.cursor != 3 {
 		t.Fatalf("wrap up: %d", h.cursor)
 	}
-	h.move(1, 5)
+	h.move(1, 4)
 	if h.cursor != 0 {
 		t.Fatalf("wrap down: %d", h.cursor)
 	}
@@ -127,8 +127,13 @@ func TestRenderHomeHasBranding(t *testing.T) {
 	if !strings.Contains(joined, "https://t.me/ShahrahAzad") {
 		t.Errorf("channel missing:\n%s", joined)
 	}
-	if !strings.Contains(joined, "اسکن خودکار") {
-		t.Errorf("primary action missing:\n%s", joined)
+	if strings.Contains(joined, "اسکن خودکار") {
+		t.Errorf("auto scan must not be in home menu:\n%s", joined)
+	}
+	for _, want := range []string{"1)", "2)", "3)", "0)"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("menu number %q missing:\n%s", want, joined)
+		}
 	}
 }
 
@@ -495,5 +500,50 @@ func TestRawSupportedAndroid(t *testing.T) {
 		if got := rawSupported(c.goos, c.goarch); got != c.want {
 			t.Fatalf("rawSupported(%s,%s)=%v want %v", c.goos, c.goarch, got, c.want)
 		}
+	}
+}
+
+// Home menu: exactly the 3 existing features + exit, renumbered 1,2,3,0.
+// No auto-scan entry (removed at Arin's direction: too early).
+func TestHomeItemsNoAutoScan(t *testing.T) {
+	items := homeItems()
+	if len(items) != 4 {
+		t.Fatalf("home items = %d, want 4", len(items))
+	}
+	wantNums := []rune{'1', '2', '3', '0'}
+	for i, it := range items {
+		if it.num != wantNums[i] {
+			t.Errorf("item %d num=%c want %c", i, it.num, wantNums[i])
+		}
+		if strings.Contains(it.label, "خودکار") {
+			t.Errorf("auto entry still present: %q", it.label)
+		}
+	}
+}
+
+// clear() must reset the dedupe cache: after external writes (submenu
+// output / finish dump) an unchanged frame must repaint, not stay blank.
+func TestScreenClearResetsDedupe(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	u := &uiScreen{w: 40, h: 10, p: palette{on: false}, out: w}
+	frame := []string{"hello", "world"}
+	u.draw(frame)
+	u.draw(frame) // deduped: no second write
+	u.clear()
+	u.draw(frame) // must write again after clear
+	buf := make([]byte, 4096)
+	_ = w.Close()
+	n, _ := r.Read(buf)
+	out := string(buf[:n])
+	if strings.Count(out, "hello") != 2 {
+		t.Fatalf("hello written %d times, want 2 (dedupe + repaint after clear): %q", strings.Count(out, "hello"), out)
+	}
+	if !strings.Contains(out, "\x1b[2J") {
+		t.Fatalf("clear sequence missing: %q", out)
 	}
 }

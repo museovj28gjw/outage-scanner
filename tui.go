@@ -126,6 +126,12 @@ func ioctlTermios(fd uintptr, req uintptr, t *rawTermios) error {
 	return nil
 }
 
+// tcflushInput discards queued terminal input so keystrokes typed in
+// the TUI are not echoed/consumed by the shell or a canonical prompt.
+func tcflushInput(fd uintptr) {
+	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, fd, 0x540B, 2) // TCFLSH, TCIOFLUSH
+}
+
 func fcntlGet(fd uintptr) (int, error) {
 	r, _, e := syscall.Syscall(syscall.SYS_FCNTL, fd, ioctlF_GETFL, 0)
 	if e != 0 {
@@ -454,10 +460,9 @@ type homeItem struct {
 // homeItems is the single source of truth for the home menu.
 func homeItems() []homeItem {
 	return []homeItem{
-		{num: '1', label: "اسکن خودکار", note: "همین را بزن", edge: uiGreen, hot: true},
-		{num: '2', label: "تست IP (TCP)", note: "رنج ایران یا CIDR دلخواه"},
-		{num: '3', label: "تست DNS ریزالورها", note: "سلامت و فیلترینگ"},
-		{num: '4', label: "اسکن SNI", note: "نفوذ با نام دامنه"},
+		{num: '1', label: "تست IP (TCP)", note: "رنج ایران یا CIDR دلخواه"},
+		{num: '2', label: "تست DNS ریزالورها", note: "سلامت و فیلترینگ"},
+		{num: '3', label: "اسکن SNI", note: "نفوذ با نام دامنه"},
 		{num: '0', label: "خروج", note: "بستن برنامه"},
 	}
 }
@@ -884,10 +889,17 @@ type uiScreen struct {
 	last string // last frame drawn (dedupe redraws)
 }
 
-// clear erases the screen and homes the cursor.
+// clear erases the screen and homes the cursor. It MUST reset the
+// dedupe cache: after any external write (submenu output, finish dump)
+// an unchanged logical frame would otherwise never be redrawn.
 func (u *uiScreen) clear() {
+	u.last = ""
 	fmt.Fprint(u.out, "\x1b[2J\x1b[H")
 }
+
+// invalidate forces the next draw to repaint even if the frame is
+// logically unchanged (after direct stdout writes outside draw()).
+func (u *uiScreen) invalidate() { u.last = "" }
 
 // draw writes the frame: clear, then each line on its own row.
 // Each line is clipped to the screen width (ANSI-aware).
@@ -942,6 +954,7 @@ type keyPump struct {
 	enable   chan struct{} // buffered(1): request enabled = true
 	disable  chan struct{} // buffered(1): request enabled = false
 	stop     chan struct{}
+	done     chan struct{}
 	stopOnce sync.Once
 
 	// leftCh carries a stopped-yet-undelivered key back out? Not needed:
@@ -957,6 +970,7 @@ func startKeyPump(fd uintptr) *keyPump {
 		enable:  make(chan struct{}, 1),
 		disable: make(chan struct{}, 1),
 		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	// Pipe the commands into the loop via select inside the goroutine.
 	go p.run(fd)
@@ -1001,6 +1015,14 @@ func (p *keyPump) stopPump() {
 	p.stopOnce.Do(func() { close(p.stop) })
 }
 
+// wait blocks until the pump goroutine has exited and restored fd flags.
+func (p *keyPump) wait() {
+	if p == nil {
+		return
+	}
+	<-p.done
+}
+
 // KeyCh is the receive side for all UI loops.
 func (p *keyPump) ch() <-chan key { return p.keys }
 
@@ -1014,10 +1036,14 @@ func (p *keyPump) ch() <-chan key { return p.keys }
 //   - preserves partial UTF-8 / incomplete CSI across reads;
 //   - never steals bytes while disabled (they remain in the kernel tty).
 func (p *keyPump) run(fd uintptr) {
+	defer close(p.done)
 	defer close(p.keys)
 
-	// Non-blocking so poll() is the only blocking call.
+	// Non-blocking so poll() is the only blocking call. Original flags
+	// are restored on exit: the fd is shared with the shell, and a
+	// leaked O_NONBLOCK garbles the shell after the program ends.
 	if fl, err := fcntlGet(fd); err == nil {
+		defer func() { _ = fcntlSet(fd, fl) }()
 		_ = fcntlSet(fd, fl|oNonblock)
 	}
 
@@ -1505,51 +1531,66 @@ func runTUI(m *menuState) bool {
 	if err := tty.enterRaw(); err != nil {
 		return false
 	}
-	// Restore on any exit path, including panic. tty.restore is idempotent
-	// and always restores the ORIGINAL saved state (never overwritten).
-	defer func() {
-		tty.restore()
-		if r := recover(); r != nil {
-			fmt.Fprint(os.Stderr, "\r\n\x1b[0m")
-			panic(r)
-		}
-	}()
-
-	// SIGTERM: restore and exit with 143. Scoped with a done channel so
-	// the goroutine exits when runTUI returns (no leak across re-entry).
-	done := make(chan struct{})
-	defer close(done)
-	sigc := make(chan os.Signal, 2)
-	signal.Notify(sigc, syscall.SIGTERM)
-	defer signal.Stop(sigc)
-	go func() {
-		select {
-		case <-sigc:
-			tty.restore()
-			os.Exit(143)
-		case <-done:
-		}
-	}()
-
 	w, h := termSizeFrom(os.Stdout.Fd())
 	if w <= 0 || h <= 0 {
 		w, h = 80, 24
 	}
 	// Minimum sane area: below this the numbered menu is better.
+	// Checked BEFORE entering the alternate screen so a false return
+	// never touches the user's screen.
 	if w < 24 || h < 8 {
+		tty.restore()
 		return false
 	}
 
 	screen := &uiScreen{w: w, h: h, p: palette{on: uiColorOn()}, out: os.Stdout}
+	// Alternate screen: all TUI/submenu/scan output is confined here,
+	// so nothing leaks into the shell scrollback (the post-scan garble).
+	fmt.Fprint(os.Stdout, "\x1b[?1049h\x1b[?25l")
 	screen.clear()
-	defer func() {
-		// leave the terminal usable
-		fmt.Fprint(os.Stdout, "\x1b[0m\x1b[2J\x1b[H")
-	}()
 
 	// ONE key pump for the whole TUI session. Sub-screens share it.
 	pump := startKeyPump(os.Stdin.Fd())
-	defer pump.stopPump()
+
+	// Single idempotent cleanup for EVERY exit path (normal, Ctrl+C,
+	// SIGTERM/SIGHUP, panic): flush typeahead, stop+wait pump (restores
+	// fd flags), leave alternate screen + show cursor, restore termios.
+	var cleanupOnce sync.Once
+	cleanup := func() {
+		cleanupOnce.Do(func() {
+			tcflushInput(tty.fd)
+			pump.stopPump()
+			pump.wait()
+			fmt.Fprint(os.Stdout, "\x1b[0m\x1b[?25h\x1b[?1049l")
+			tty.restore()
+		})
+	}
+	defer func() {
+		cleanup()
+		if r := recover(); r != nil {
+			panic(r)
+		}
+	}()
+
+	// SIGTERM/SIGHUP: cleanup then exit. SIGINT is NOT registered here:
+	// in raw mode Ctrl+C arrives as a key; in canonical submenus the
+	// engine's own interrupt handling must run first.
+	done := make(chan struct{})
+	defer close(done)
+	sigc := make(chan os.Signal, 2)
+	signal.Notify(sigc, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigc)
+	go func() {
+		select {
+		case sig := <-sigc:
+			cleanup()
+			if sig == syscall.SIGHUP {
+				os.Exit(129)
+			}
+			os.Exit(143)
+		case <-done:
+		}
+	}()
 
 	// Home screen loop.
 	home := homeModel{online: onlineState{checked: false}}
@@ -1585,7 +1626,6 @@ func runTUI(m *menuState) bool {
 
 		switch k.kind {
 		case keyCtrlC, keyEsc:
-			fmt.Fprint(os.Stdout, "\x1b[0m\x1b[2J\x1b[H"+fa("خداحافظ.")+"\r\n")
 			m.eof = true
 			return true
 		case keyUp:
@@ -1600,7 +1640,6 @@ func runTUI(m *menuState) bool {
 			reprobeOnline(probeCh)
 		case keyRune:
 			if k.r == 'q' || k.r == 'Q' {
-				fmt.Fprint(os.Stdout, "\x1b[0m\x1b[2J\x1b[H"+fa("خداحافظ.")+"\r\n")
 				m.eof = true
 				return true
 			}
@@ -1647,16 +1686,13 @@ func handleHomeChoice(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPu
 	resetInterrupted()
 	switch n {
 	case 0:
-		fmt.Fprint(os.Stdout, "\x1b[0m\x1b[2J\x1b[H"+fa("خداحافظ.")+"\r\n")
 		m.eof = true
 		return true
 	case 1:
-		runLiveAutoScan(m, tty, screen, pump)
-	case 2:
 		runLiveWrap(m, tty, screen, pump, "تست IP (TCP)", func() { m.menuTCPScan() })
-	case 3:
+	case 2:
 		runLiveWrap(m, tty, screen, pump, "تست DNS ریزالورها", func() { m.menuResolverSweep() })
-	case 4:
+	case 3:
 		runLiveWrap(m, tty, screen, pump, "اسکن SNI", func() { m.menuSNIScan() })
 	}
 	return false
@@ -1672,15 +1708,28 @@ func handleHomeChoice(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPu
 // the saved original (see ttyState.enterRaw).
 func runLiveWrap(m *menuState, tty *ttyState, screen *uiScreen, pump *keyPump, title string, fn func()) {
 	pump.setEnabled(false)
+	// Give the pump a moment to observe disable before canonical mode
+	// exposes stdin to bufio, then drop TUI typeahead.
+	time.Sleep(30 * time.Millisecond)
+	tcflushInput(tty.fd)
 	tty.restore()
-	// ANSI clears for a clean canonical sub-menu.
-	fmt.Fprint(os.Stdout, "\x1b[0m\x1b[2J\x1b[H")
+	// The pump set O_NONBLOCK on stdin; canonical bufio prompts would
+	// read EAGAIN and see instant EOF. Clear it for the sub-menu and
+	// restore it for the pump afterwards.
+	if fl, err := fcntlGet(tty.fd); err == nil {
+		_ = fcntlSet(tty.fd, fl&^oNonblock)
+		defer func() { _ = fcntlSet(tty.fd, fl) }()
+	}
+	screen.clear()
 	fmt.Fprintln(os.Stdout, fa("--- "+title+" ---"))
 	fn()
+	tcflushInput(tty.fd)
 	// Re-enter raw mode WITHOUT overwriting the saved original state.
 	if err := tty.enterRaw(); err != nil {
-		// Could not re-enter raw: leave screen as-is; the caller's defer
-		// will restore. Sub-menu path was still completed.
+		// Could not re-enter raw: still clear/invalidate and re-enable
+		// the pump so the session cleanup restores a usable terminal.
+		screen.clear()
+		pump.setEnabled(true)
 		return
 	}
 	// Drop anything the pump had already decoded before disable took

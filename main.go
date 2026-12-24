@@ -2386,6 +2386,8 @@ func runMenu(dataDir string) {
 	// v8: full-screen TUI home when a raw terminal is available;
 	// otherwise the numbered menu below (pipes/tests unchanged).
 	if runTUI(m) {
+		// Printed after runTUI cleanup left the alternate screen.
+		fmt.Println(fa("خداحافظ."))
 		return
 	}
 	// Numbered fallback only: logo + warning here, never before the TUI.
@@ -2394,7 +2396,6 @@ func runMenu(dataDir string) {
 	fmt.Println(paint("33", fa("هشدار: فقط رنج مجاز را اسکن کن.")))
 	for {
 		choice := m.pick("منوی اصلی", "خروج", []string{
-			"اسکن خودکار",
 			"تست IP (TCP)",
 			"تست DNS ریزالورها",
 			"اسکن SNI",
@@ -2406,12 +2407,10 @@ func runMenu(dataDir string) {
 		resetInterrupted() // a Ctrl+C in the last scan must not block the next one
 		switch choice {
 		case 1:
-			m.menuAutoScan()
-		case 2:
 			m.menuTCPScan()
-		case 3:
+		case 2:
 			m.menuResolverSweep()
-		case 4:
+		case 3:
 			m.menuSNIScan()
 		}
 		if m.eof {
