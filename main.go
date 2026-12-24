@@ -2339,16 +2339,6 @@ func (m *menuState) sizeOK(checks int) bool {
 	return true
 }
 
-// logoLines is the GABRIEL logo (printed in red).
-var logoLines = []string{
-	" ██████╗  █████╗ ██████╗ ██████╗ ██╗███████╗██╗",
-	"██╔════╝ ██╔══██╗██╔══██╗██╔══██╗██║██╔════╝██║",
-	"██║  ███╗███████║██████╔╝██████╔╝██║█████╗  ██║",
-	"██║   ██║██╔══██║██╔══██╗██╔══██╗██║██╔══╝  ██║",
-	"╚██████╔╝██║  ██║██████╔╝██║  ██║██║███████╗███████╗",
-	" ╚═════╝ ╚═╝  ╚═╝╚═════╝ ╚═╝  ╚═╝╚═╝╚══════╝╚══════╝",
-}
-
 // useColor: colors only on a real terminal; NO_COLOR=1 turns them off.
 var useColor = os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb" && isTerminalFile(os.Stdout)
 
@@ -2360,17 +2350,14 @@ func paint(style, s string) string {
 	return "\x1b[" + style + "m" + s + "\x1b[0m"
 }
 
-// printLogo prints the red GABRIEL logo and the tool name under it.
-// appVersion is shown in the menu banner.
-const appVersion = "v7.2.1"
-
+// printLogo prints the شاهراه آزاد header for the numbered fallback menu.
+// appVersion is defined in tui.go (brandVersion).
 func printLogo() {
 	fmt.Println()
-	for _, l := range logoLines {
-		fmt.Println("  " + paint("1;31", l))
-	}
+	fmt.Println("  " + paint("1;36", fa(brandName)))
+	fmt.Println("  " + paint("2", fa(brandTagline)+"  ·  "+appVersion))
 	fmt.Println("  " + paint("2", "──────────────────────────────────────────────────────"))
-	fmt.Println("  " + paint("1", "outage-scanner "+appVersion) + paint("2", "   ·   IP  ·  DNS  ·  SNI"))
+	fmt.Println("  " + paint("2", brandChannel))
 	fmt.Println("  " + paint("2", "──────────────────────────────────────────────────────"))
 }
 
@@ -2388,9 +2375,14 @@ func runMenu(dataDir string) {
 	lim := currentLimits()
 	m.cfg = scanConfig{workers: lim.Workers, timeout: lim.Timeout, rate: lim.Rate, out: "results", dataDir: dataDir, repeat: lim.Repeat}
 
-	// The main menu: 3 features + exit. Nothing else.
+	// v8: full-screen TUI home when a raw terminal is available;
+	// otherwise the numbered menu below (pipes/tests unchanged).
+	if runTUI(m) {
+		return
+	}
 	for {
 		choice := m.pick("منوی اصلی", "خروج", []string{
+			"پیدا کردن سوراخ‌های باز (خودکار)",
 			"تست IP (TCP)",
 			"تست DNS ریزالورها",
 			"اسکن SNI",
@@ -2402,16 +2394,51 @@ func runMenu(dataDir string) {
 		resetInterrupted() // a Ctrl+C in the last scan must not block the next one
 		switch choice {
 		case 1:
-			m.menuTCPScan()
+			m.menuAutoHole()
 		case 2:
-			m.menuResolverSweep()
+			m.menuTCPScan()
 		case 3:
+			m.menuResolverSweep()
+		case 4:
 			m.menuSNIScan()
 		}
 		if m.eof {
 			return
 		}
 	}
+}
+
+// menuAutoHole is the numbered-menu twin of the TUI primary action:
+// sample clean IPs, staged clean checker, finish(). No new scan code.
+func (m *menuState) menuAutoHole() {
+	fmt.Println()
+	fmt.Println(fa("--- پیدا کردن سوراخ‌های باز ---"))
+	maxIPs := m.askInt("چند IP نمونه بردارم؟", 200, 1, 100000)
+	if m.eof {
+		return
+	}
+	ips, err := sampleCleanIPs(maxIPs, 0)
+	if err != nil {
+		fmt.Println(fa(err.Error()))
+		return
+	}
+	if len(ips) == 0 {
+		fmt.Println(fa("هیچ IP هدفی نیست."))
+		return
+	}
+	if !m.sizeOK(len(ips) * 7) {
+		return
+	}
+	jobs := make([]job, 0, len(ips))
+	for _, ip := range ips {
+		jobs = append(jobs, job{ip: ip, port: 443})
+	}
+	cfg := m.cfg
+	cfg.out = scanOutName("auto", time.Now())
+	check := cleanChecker(cfg.timeout)
+	cfg.rankCheck = check
+	open, all, total := runJobs(jobs, cfg, check)
+	finish(open, all, total, cfg)
 }
 
 // menuResolverSweep: the whole resolvers file, deep hijack check, with

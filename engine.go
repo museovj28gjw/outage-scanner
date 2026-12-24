@@ -87,7 +87,7 @@ type liveStats struct {
 	ring      [recentWindow]bool
 	ringPos   int
 	ringFull  bool
-	everOpen  bool
+	everOpen  atomic.Int64 // v8: read by TUI snapshot concurrently
 	lastAlarm time.Time
 }
 
@@ -98,7 +98,7 @@ func (s *liveStats) add(r Result) {
 	s.done.Add(1)
 	if r.Open {
 		s.open.Add(1)
-		s.everOpen = true
+		s.everOpen.Store(1)
 	}
 	if r.Verdict == "local-error" {
 		s.localErr.Add(1)
@@ -125,7 +125,7 @@ func (s *liveStats) add(r Result) {
 
 // networkDownSuspected: it worked before, and the last 500 probes found nothing.
 func (s *liveStats) networkDownSuspected() bool {
-	return s.everOpen && s.recentN.Load() >= 500 && s.recentOK.Load() == 0
+	return s.everOpen.Load() > 0 && s.recentN.Load() >= 500 && s.recentOK.Load() == 0
 }
 
 func (s *liveStats) line() string {
@@ -328,6 +328,9 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		defer stopTick()
 		defer close(jobsCh)
 		for _, j := range jobs {
+			if uiStop != nil && uiStop() {
+				return
+			}
 			if tick != nil {
 				select {
 				case <-tick:
@@ -348,6 +351,9 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 	}()
 
 	stats := newLiveStats(len(jobs))
+	if uiProgress != nil {
+		uiProgress(stats) // v8: TUI polls this pointer
+	}
 	stopProgress := make(chan struct{})
 	progressDone := make(chan struct{})
 	go func() {
@@ -357,7 +363,11 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		for {
 			select {
 			case <-t.C:
-				printStatus(stats.line())
+				if uiProgress != nil {
+					uiProgress(stats)
+				} else {
+					printStatus(stats.line())
+				}
 			case <-stopProgress:
 				return
 			}
@@ -375,11 +385,16 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		if r.Open {
 			open = append(open, r)
 			all = append(all, r)
-			prov := ""
-			if r.Provider != "" {
-				prov = " {" + r.Provider + "}"
+			if uiFind != nil {
+				uiFind(r)
 			}
-			printOut(fmt.Sprintf("OPEN  %s:%d  %dms  [%s]%s %s", r.IP, r.Port, r.LatencyMs, r.Mode, prov, r.Detail))
+			if uiProgress == nil {
+				prov := ""
+				if r.Provider != "" {
+					prov = " {" + r.Provider + "}"
+				}
+				printOut(fmt.Sprintf("OPEN  %s:%d  %dms  [%s]%s %s", r.IP, r.Port, r.LatencyMs, r.Mode, prov, r.Detail))
+			}
 		} else if len(all) < maxMemVerdicts {
 			all = append(all, r)
 		} else {
@@ -388,21 +403,30 @@ func runJobsCollect(jobs []job, cfg scanConfig, check checker) ([]Result, []Resu
 		}
 		if stats.networkDownSuspected() && time.Since(lastWarn) > time.Minute {
 			lastWarn = time.Now()
-			printOut(fa("هشدار: ۵۰۰ بررسی آخر هیچ بازی نداشت، در حالی که قبلاً داشتیم — شاید اینترنت خودت قطع شده است."))
+			if uiWarn != nil {
+				uiWarn("هشدار: اتصال خودت قطع به‌نظر می‌رسد")
+			}
+			if uiProgress == nil {
+				printOut(fa("هشدار: ۵۰۰ بررسی آخر هیچ بازی نداشت، در حالی که قبلاً داشتیم — شاید اینترنت خودت قطع شده است."))
+			}
 		}
 	}
 	close(stopProgress)
 	<-progressDone
 	endStatus()
 	if le := stats.localErr.Load(); le > 0 {
-		printOut(fa(fmt.Sprintf("هشدار: %s بررسی به‌خاطر محدودیت سوکت/فایل روی همین دستگاه انجام نشد (حکم local-error)؛ در آمار «بسته/مسدود» نیامده‌اند. تعداد همزمانی به %s کم شد.", fnum(le), fnum(int64(gate.currentLimit())))))
+		if uiProgress == nil {
+			printOut(fa(fmt.Sprintf("هشدار: %s بررسی به‌خاطر محدودیت سوکت/فایل روی همین دستگاه انجام نشد (حکم local-error)؛ در آمار «بسته/مسدود» نیامده‌اند. تعداد همزمانی به %s کم شد.", fnum(le), fnum(int64(gate.currentLimit())))))
+		}
 	}
 	lastPass.mu.Lock()
 	lastPass.counts, lastPass.total, lastPass.spilled = counts, total, spilled
 	lastPass.mu.Unlock()
 	if ctx.Err() != nil {
 		markInterrupted()
-		printOut(fa("قطع شد؛ نتیجه‌ی بخش انجام‌شده ذخیره می‌شود (ناقص است)."))
+		if uiProgress == nil {
+			printOut(fa("قطع شد؛ نتیجه‌ی بخش انجام‌شده ذخیره می‌شود (ناقص است)."))
+		}
 	}
 	return open, all
 }

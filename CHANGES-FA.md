@@ -36,3 +36,6 @@
 
 ## فایل‌های تغییرکرده
 `sample.go` (جدید)، `sample_test.go` (جدید)، `main.go`، `parse_test.go`، `menu_test.go`، `embed_test.go`، `tools/update-foreign-ranges.py`، `data/foreign-ranges.txt` (فقط نام بخش Akamai).
+
+## ایده پارک‌شده 2026-12-24: الگوی Globalping
+ارین گفت فعلاً ایده کنار گذاشته شود. الگو، نه کپی: تست چندنقطه‌ای (پروب ایران/خارج + سوئد)، انتخاب پروب بر اساس ASN/اپراتور، نردبان Ping→Traceroute→DNS→HTTP، تأیید نهایی لیست کوتاه با API گلوبال‌پینگ با رعایت سقف، و در آینده شبکه پروب خودمان از کاربرهای کانال.
