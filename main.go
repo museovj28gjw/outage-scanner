@@ -89,18 +89,19 @@ type Result struct {
 	Port      int        `json:"port"`
 	Open      bool       `json:"open"`
 	LatencyMs int64      `json:"latency_ms"`
-	Mode      string     `json:"mode"`                // "tcp", "dns" or "sni"
-	Detail    string     `json:"detail"`              // e.g. DNS answer count, TLS certificate name
-	Verdict   string     `json:"verdict,omitempty"`   // v3: clean / hijacked / filtered / refused / timeout / ...
-	Answers   []string   `json:"answers,omitempty"`   // v3: DNS answer IPs (A + AAAA)
-	DNSSEC    bool       `json:"dnssec,omitempty"`    // v3: AD bit seen in the reply
-	EDNS      bool       `json:"edns,omitempty"`      // v3: OPT record seen in the reply
-	Tag       string     `json:"tag,omitempty"`       // v4: -tag label (where the scan ran from)
-	Vantage   string     `json:"vantage,omitempty"`   // v6: iran | abroad | mobile (where the scan ran from)
-	TS        string     `json:"ts,omitempty"`        // v6: scan time, RFC3339 UTC
-	Provider  string     `json:"provider,omitempty"`  // foreign-ranges section, e.g. Google / Gcore CDN
-	Stability *Stability `json:"stability,omitempty"` // v7: repeated-test quality of an open result
-	Rank      int        `json:"rank,omitempty"`      // v7: position in the stability ranking (1 = best)
+	Mode      string     `json:"mode"`                 // "tcp", "dns" or "sni"
+	Detail    string     `json:"detail"`               // e.g. DNS answer count, TLS certificate name
+	Verdict   string     `json:"verdict,omitempty"`    // v3: clean / hijacked / filtered / refused / timeout / ...
+	Answers   []string   `json:"answers,omitempty"`    // v3: DNS answer IPs (A + AAAA)
+	DNSSEC    bool       `json:"dnssec,omitempty"`     // v3: AD bit seen in the reply
+	EDNS      bool       `json:"edns,omitempty"`       // v3: OPT record seen in the reply
+	Tag       string     `json:"tag,omitempty"`        // v4: -tag label (where the scan ran from)
+	Vantage   string     `json:"vantage,omitempty"`    // v6: iran | abroad | mobile (where the scan ran from)
+	TS        string     `json:"ts,omitempty"`         // v6: scan time, RFC3339 UTC
+	Provider  string     `json:"provider,omitempty"`   // foreign-ranges section, e.g. Google / Gcore CDN
+	Stability *Stability `json:"stability,omitempty"`  // v7: repeated-test quality of an open result
+	Rank      int        `json:"rank,omitempty"`       // v7: position in the stability ranking (1 = best)
+	DNSMatrix *DNSMatrix `json:"dns_matrix,omitempty"` // -dns-matrix: per-transport matrix detail
 }
 
 // job is one single check: an IP + port, plus the SNI/domain it needs.
@@ -152,6 +153,7 @@ func main() {
 	controlFlag := flag.String("control", defaultControls, "trusted control resolvers for hijack comparison")
 	dotFlag := flag.Bool("dot", false, "also test DNS-over-TLS on port 853 (resolver sweeps only)")
 	dohFlag := flag.Bool("doh", false, "also test DNS-over-HTTPS on port 443 (resolver sweeps only)")
+	dnsMatrixFlag := flag.Bool("dns-matrix", false, "resolver sweeps: per-resolver protocol matrix UDP/53 + TCP/53 + DoT/853 + DoH/443 in parallel with tiered verdicts (requires -resolvers)")
 	tagFlag := flag.String("tag", "", "label for this scan (e.g. foreign-server), saved in the results")
 	// v6 flags: full Iran scan, staged SNI, TCP/53 probe, vantage.
 	allRangesFlag := flag.Bool("all-ranges", false, "full Iran scan: every usable IP in data/iran-ranges.txt (needs -yes; run only from your own server)")
@@ -211,7 +213,7 @@ func main() {
 	if err := validateCLI(setFlags, flag.NArg(), flag.Args(), cliValues{
 		sni: *sniFlag, sniList: *sniListFlag, host: *hostFlag, baseline: *sniBaselineFlag,
 		tag: *tagFlag, out: *outFlag, dns: *dnsFlag, dns2: *dns2Flag, resolvers: *resolversFlag,
-		allRanges: *allRangesFlag, repeat: *repeatFlag, paths: *pathsFlag,
+		allRanges: *allRangesFlag, repeat: *repeatFlag, paths: *pathsFlag, dnsMatrix: *dnsMatrixFlag,
 	}); err != nil {
 		fatalf("%v", err)
 	}
@@ -364,6 +366,7 @@ func main() {
 			tcp53:    *tcp53Flag,
 			dot:      *dotFlag,
 			doh:      *dohFlag,
+			matrix:   *dnsMatrixFlag,
 		}
 		open, all, total := runResolverSweep(ips, opts, cfg)
 		finish(open, all, total, cfg)
@@ -750,6 +753,7 @@ type resolverSweepOptions struct {
 	tcp53    bool // also dial TCP/53 per resolver (same sweep)
 	dot      bool // also test DoT on 853 for the same IPs
 	doh      bool // also test DoH on 443 for the same IPs
+	matrix   bool // -dns-matrix: per-resolver protocol matrix (opts out of the legacy passes)
 }
 
 // runResolverSweep runs the deep resolver sweep (v3/v4) over ips: A +
@@ -777,6 +781,10 @@ func domainHasWildcard(domain string, controls []string, timeout time.Duration) 
 }
 
 func runResolverSweep(ips []string, opts resolverSweepOptions, cfg scanConfig) ([]Result, []Result, int) {
+	if opts.matrix {
+		mopts := dnsMatrixOptions{domain: opts.domain, dns2: opts.dns2, qtypes: opts.qtypes, timeout: cfg.timeout, rate: cfg.rate, controls: opts.controls}
+		return runDNSMatrixSweep(ips, mopts, cfg)
+	}
 	control := resolveControl(opts.domain, opts.controls, cfg.timeout)
 	if !control.ok {
 		fmt.Printf("warning: control resolvers %v did not answer — verdicts will be 'open-unverified'\n", opts.controls)
@@ -2189,12 +2197,13 @@ func parseMenuInt(s string, def, min, max int) (int, bool) {
 }
 
 type menuState struct {
-	reader  *bufio.Reader
-	dataDir string
-	cfg     scanConfig // output prefix, tag, rate, workers, timeout
-	inIran  bool       // server location (Iran or abroad)
-	viewSet bool       // the Iran/abroad view was already asked once
-	eof     bool       // stdin closed — stop the menu
+	reader      *bufio.Reader
+	dataDir     string
+	cfg         scanConfig // output prefix, tag, rate, workers, timeout
+	inIran      bool       // server location (Iran or abroad)
+	viewSet     bool       // the Iran/abroad view was already asked once
+	eof         bool       // stdin closed — stop the menu
+	matrixAsked bool
 }
 
 func (m *menuState) readLine() string {
@@ -2467,9 +2476,23 @@ func (m *menuState) menuResolverSweep() {
 	// Together they separate "cannot reach the internet" from
 	// "reaches it but filters". Empty = skip.
 	dns2 := m.askString("دامنه‌ی دوم (فیلترشده، خالی = رد شود)", "")
-	extra := m.askBool("DoT و DoH هم تست شود؟ (کندتر)", false)
 	if m.eof {
 		return
+	}
+	matrix := false
+	if !m.matrixAsked {
+		matrix = m.askBool("ماتریس کامل پروتکل‌ها (UDP/53 + TCP/53 + DoT/853 + DoH/443) اجرا شود؟ (سنگین و کند؛ پیش‌فرض نه)", false)
+		m.matrixAsked = true
+		if m.eof {
+			return
+		}
+	}
+	extra := false
+	if !matrix {
+		extra = m.askBool("DoT و DoH هم تست شود؟ (کندتر)", false)
+		if m.eof {
+			return
+		}
 	}
 	domain, dns2 = normalizeDomain(domain), normalizeDomain(dns2)
 	if !validDomain(domain) || (dns2 != "" && !validDomain(dns2)) {
@@ -2489,6 +2512,9 @@ func (m *menuState) menuResolverSweep() {
 		fmt.Print(fa(fmt.Sprintf("هشدار: %d خط خراب رد شد\n", bad)))
 	}
 	checks := len(ips)
+	if matrix {
+		checks *= 4
+	}
 	if extra {
 		checks *= 3
 	}
@@ -2514,6 +2540,7 @@ func (m *menuState) menuResolverSweep() {
 		controls: strings.Split(defaultControls, ","),
 		dot:      extra,
 		doh:      extra,
+		matrix:   matrix,
 	}
 	open, all, total := runResolverSweep(ips, opts, cfg)
 	finish(open, all, total, cfg)
@@ -2887,7 +2914,7 @@ func (m *menuState) menuFullScan() {
 // cliValues are the flag values validateCLI looks at.
 type cliValues struct {
 	sni, sniList, host, baseline, tag, out, dns, dns2, resolvers string
-	allRanges, paths                                             bool
+	allRanges, paths, dnsMatrix                                  bool
 	repeat                                                       int
 }
 
@@ -2949,7 +2976,7 @@ func validateCLI(set map[string]bool, nargs int, args []string, v cliValues) err
 			return fmt.Errorf("-%s فقط با -sni یا -sni-list کار می‌کند", f)
 		}
 	}
-	for _, f := range []string{"dot", "doh", "tcp53", "dns2"} {
+	for _, f := range []string{"dot", "doh", "tcp53", "dns2", "dns-matrix"} {
 		if set[f] && v.resolvers == "" {
 			return fmt.Errorf("-%s فقط همراه -resolvers (تست DNS ریزالورها) کار می‌کند", f)
 		}
