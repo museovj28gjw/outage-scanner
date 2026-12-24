@@ -388,6 +388,43 @@ func TestValidateCLI(t *testing.T) {
 	}
 }
 
+// Android/Termux argv bug: executable path leaked into argv[1] must be
+// dropped, real stray positional args must survive for validateCLI.
+func TestDropSelfArg(t *testing.T) {
+	const exe = "/data/data/com.termux/files/home/shahrah2/shahrah-azad-scanner-arm64"
+	const argv0 = "./shahrah-azad-scanner-arm64"
+	cases := []struct {
+		name string
+		argv []string
+		a0   string
+		exe  string
+		want []string
+	}{
+		{"no args", []string{argv0}, argv0, exe, []string{argv0}},
+		{"termux duplicate abs path", []string{argv0, exe}, argv0, exe, []string{argv0}},
+		{"exact argv0", []string{argv0, argv0}, argv0, exe, []string{argv0}},
+		{"loader argv0", []string{"/system/bin/linker64", exe}, "/system/bin/linker64", exe, []string{"/system/bin/linker64"}},
+		{"same basename other dir", []string{argv0, "/tmp/other/shahrah-azad-scanner-arm64"}, argv0, exe, []string{argv0}},
+		{"bare basename kept", []string{argv0, "shahrah-azad-scanner-arm64"}, argv0, exe, []string{argv0, "shahrah-azad-scanner-arm64"}},
+		{"real positional kept", []string{argv0, "1.2.3.0/24"}, argv0, exe, []string{argv0, "1.2.3.0/24"}},
+		{"second positional untouched", []string{argv0, "1.2.3.0/24", exe}, argv0, exe, []string{argv0, "1.2.3.0/24", exe}},
+		{"exePath empty argv0 match", []string{argv0, argv0}, argv0, "", []string{argv0}},
+		{"directory arg kept", []string{argv0, "/data/data/com.termux/files/home/shahrah2/"}, argv0, exe, []string{argv0, "/data/data/com.termux/files/home/shahrah2/"}},
+		{"empty arg kept", []string{argv0, ""}, argv0, exe, []string{argv0, ""}},
+		{"duplicate then flag kept", []string{argv0, exe, "-menu"}, argv0, exe, []string{argv0, "-menu"}},
+	}
+	for _, c := range cases {
+		orig := append([]string(nil), c.argv...)
+		got := dropSelfArg(c.argv, c.a0, c.exe)
+		if strings.Join(got, "\x00") != strings.Join(c.want, "\x00") {
+			t.Errorf("%s: got %q want %q", c.name, got, c.want)
+		}
+		if strings.Join(c.argv, "\x00") != strings.Join(orig, "\x00") {
+			t.Errorf("%s: input mutated %q", c.name, c.argv)
+		}
+	}
+}
+
 func TestFaWrapKeepsWordsWhole(t *testing.T) {
 	out := faWrap("این یک جمله‌ی نسبتاً طولانی است که باید شکسته شود", 20)
 	for _, l := range strings.Split(out, "\n") {

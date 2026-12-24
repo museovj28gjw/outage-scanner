@@ -169,6 +169,18 @@ func main() {
 	udpFlag := flag.Bool("udp", true, "with -paths: also probe UDP/53 (DNS) and UDP/443 (QUIC); -udp=false = TCP only")
 	tcpPortsFlag := flag.String("tcp-ports", "", "with -paths: TCP ports to probe (default 443,80,8443,53,853)")
 	menuFlag := flag.Bool("menu", false, "interactive menu: the 3 scans from a numbered list, no other flags needed (also starts with no flags at all)")
+	// Android/Termux: the loader can leave the executable path as argv[1],
+	// so flag.Args() would contain our own path as a positional argument
+	// and validateCLI would reject a bare run. Drop that single duplicate
+	// before flag.Parse(); real stray args still reach validateCLI.
+	exePath := ""
+	if exe, err := os.Executable(); err == nil {
+		exePath = exe
+		if resolved, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+			exePath = resolved
+		}
+	}
+	os.Args = dropSelfArg(os.Args, os.Args[0], exePath)
 	flag.Parse()
 	if *workersFlag < 1 || *workersFlag > 20000 {
 		fatalf("-workers باید بین 1 و 20000 باشد")
@@ -2881,6 +2893,46 @@ type cliValues struct {
 }
 
 var safeNameRe = regexp.MustCompile(`^[A-Za-z0-9._\-]+$`)
+
+// selfArgMatches reports whether arg is the program's own path.
+// Android/Termux can leave the executable path in argv[1] as well as
+// argv[0], in a different form ("./name" vs "/abs/dir/name"), so:
+//   - exact match against argv[0] or the resolved executable path;
+//   - for a path-shaped argument (contains a separator), basename match;
+//   - a bare basename is NOT accepted unless it equals argv[0] exactly
+//     (a plain positional equal to the binary name is a real user mistake).
+func selfArgMatches(arg, argv0, exePath string) bool {
+	if arg == "" {
+		return false
+	}
+	if arg == argv0 || (exePath != "" && arg == exePath) {
+		return true
+	}
+	if !strings.ContainsAny(arg, `/\`) {
+		return false
+	}
+	base := filepath.Base(arg)
+	if base == "." || base == ".." || base == "" || base == string(filepath.Separator) {
+		return false
+	}
+	if argv0 != "" && base == filepath.Base(argv0) {
+		return true
+	}
+	return exePath != "" && base == filepath.Base(exePath)
+}
+
+// dropSelfArg removes argv[1] when it duplicates the program's own path
+// (see selfArgMatches). Only that one leading argument is ever dropped;
+// everything else is left for validateCLI. Input is never mutated.
+func dropSelfArg(argv []string, argv0, exePath string) []string {
+	if len(argv) < 2 || !selfArgMatches(argv[1], argv0, exePath) {
+		return argv
+	}
+	out := make([]string, 0, len(argv)-1)
+	out = append(out, argv[0])
+	out = append(out, argv[2:]...)
+	return out
+}
 
 // validateCLI rejects flags that do nothing in the chosen mode, stray
 // positional arguments, and unsafe label/path values (B11). Pure function,
