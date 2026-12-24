@@ -1663,7 +1663,6 @@ func reprobeOnline(ch chan onlineState) {
 	case <-ch:
 	default:
 	}
-	go func() { probeOnline(1200 * time.Millisecond) }() // warm-up? no:
 	// Run the probe and push result into ch (buffered 1, drop if full).
 	go func() {
 		st := probeOnline(1200 * time.Millisecond)
@@ -1954,9 +1953,10 @@ scanLoop:
 func writeOSC52(s string) {
 	const maxOSC = 70000
 	if len(s) > maxOSC {
-		// Trim on a valid boundary (byte slice is fine: base64 will
-		// encode whatever bytes remain; clipboard text may be cut).
 		s = s[:maxOSC]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
 	}
 	enc := base64.StdEncoding.EncodeToString([]byte(s))
 	fmt.Fprintf(os.Stdout, "\x1b]52;c;%s\x07", enc)

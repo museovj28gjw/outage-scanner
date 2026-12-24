@@ -53,7 +53,7 @@ func dnsProbeTry(ip, domain string, control controlSet, timeout time.Duration) d
 		}
 		return dnsTry{outcome: "error"}
 	}
-	buf := make([]byte, 4096)
+	buf := make([]byte, 65535) // never truncate a big reply
 	for {
 		n, err := client.conn.Read(buf)
 		if err != nil {

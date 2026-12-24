@@ -148,7 +148,7 @@ func (s *liveStats) line() string {
 		succAll = 100 * float64(s.open.Load()) / float64(done)
 	}
 	if n := s.recentN.Load(); n > 0 {
-		succRecent = 100 * float64(s.recentOK.Load()) / float64(n)
+		succRecent = min(100, 100*float64(s.recentOK.Load())/float64(n))
 	}
 	txt := fmt.Sprintf("... %s از %s (%s٪) — باز: %s — موفقیت: %s٪ (۱۰۰۰ آخر: %s٪) — %s در ثانیه — مانده: %s",
 		fnum(done), fnum(s.total), toPersianDigits(fmt.Sprintf("%.0f", pct)), fnum(s.open.Load()),
@@ -453,9 +453,16 @@ func finish(open, all []Result, total int, cfg scanConfig) {
 	sigc := make(chan os.Signal, 4)
 	signal.Notify(sigc, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigc)
+	doneFin := make(chan struct{})
+	defer close(doneFin)
 	go func() {
-		for range sigc {
-			fmt.Fprintln(os.Stderr, fa("در حال ذخیره‌ی نتیجه‌ها… (لطفاً صبر کن)"))
+		for {
+			select {
+			case <-sigc:
+				fmt.Fprintln(os.Stderr, fa("در حال ذخیره‌ی نتیجه‌ها… (لطفاً صبر کن)"))
+			case <-doneFin:
+				return
+			}
 		}
 	}()
 
